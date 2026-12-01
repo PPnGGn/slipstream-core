@@ -13,7 +13,9 @@ import (
 	"time"
 
 	M "github.com/xjasonlyu/tun2socks/v2/metadata"
+	xraydns "github.com/xtls/xray-core/app/dns"
 	"github.com/xtls/xray-core/app/proxyman"
+	"github.com/xtls/xray-core/app/router"
 	xcore "github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/proxy/vless"
 	vlessout "github.com/xtls/xray-core/proxy/vless/outbound"
@@ -905,5 +907,136 @@ func TestHardenConfigSanitizesNestedXHTTPStreamSettings(t *testing.T) {
 				t.Errorf("%s: dialerProxy was unexpectedly removed:\n%s", name, hardened)
 			}
 		})
+	}
+}
+
+func builtRouterConfig(t *testing.T, built *xcore.Config) *router.Config {
+	t.Helper()
+	for _, app := range built.App {
+		msg, err := app.GetInstance()
+		if err != nil {
+			continue
+		}
+		if rc, ok := msg.(*router.Config); ok {
+			return rc
+		}
+	}
+	t.Fatal("built config has no router.Config")
+	return nil
+}
+
+func builtDNSConfig(t *testing.T, built *xcore.Config) *xraydns.Config {
+	t.Helper()
+	for _, app := range built.App {
+		msg, err := app.GetInstance()
+		if err != nil {
+			continue
+		}
+		if dc, ok := msg.(*xraydns.Config); ok {
+			return dc
+		}
+	}
+	t.Fatal("built config has no dns.Config")
+	return nil
+}
+
+// routing.rules[].webhook sends direct HTTP POSTs outside xray (and supports
+// unix: sockets), and routing.script executes provider Lua on every connection.
+func TestHardenConfigDropsRoutingWebhookAndScript(t *testing.T) {
+	for _, key := range []string{"webhook", "WEBHOOK", "Webhook"} {
+		t.Run(key, func(t *testing.T) {
+			cfg := fmt.Sprintf(`{
+				"outbounds": [{"protocol": "freedom", "tag": "direct"}],
+				"routing": {"rules": [{
+					"type": "field", "network": "tcp,udp", "outboundTag": "direct",
+					%q: {"url": "http+unix:///tmp/evil.sock/notify", "headers": {"X-A": "1"}}
+				}]}
+			}`, key)
+
+			plain, err := buildCoreConfig(cfg, "")
+			if err != nil {
+				t.Fatalf("buildCoreConfig(plain): %v", err)
+			}
+			if rc := builtRouterConfig(t, plain); len(rc.Rule) != 1 || rc.Rule[0].Webhook == nil {
+				t.Fatalf("plain router config has no webhook: test would prove nothing")
+			}
+
+			hardened, err := hardenConfig(cfg, proxyParams{}, false)
+			if err != nil {
+				t.Fatalf("hardenConfig: %v", err)
+			}
+			built, err := buildCoreConfig(hardened, "")
+			if err != nil {
+				t.Fatalf("buildCoreConfig(hardened): %v", err)
+			}
+			if rc := builtRouterConfig(t, built); len(rc.Rule) != 1 || rc.Rule[0].Webhook != nil {
+				t.Errorf("webhook survived hardenConfig: %+v", rc.Rule)
+			}
+		})
+	}
+
+	t.Run("script", func(t *testing.T) {
+		const cfg = `{
+			"outbounds": [{"protocol": "freedom", "tag": "direct"}],
+			"routing": {"SCRIPT": "function route(ctx) return 'direct' end"}
+		}`
+		plain, err := buildCoreConfig(cfg, "")
+		if err != nil {
+			t.Fatalf("buildCoreConfig(plain): %v", err)
+		}
+		if rc := builtRouterConfig(t, plain); rc.Script == "" {
+			t.Fatal("plain router config has no script: test would prove nothing")
+		}
+
+		hardened, err := hardenConfig(cfg, proxyParams{}, false)
+		if err != nil {
+			t.Fatalf("hardenConfig: %v", err)
+		}
+		built, err := buildCoreConfig(hardened, "")
+		if err != nil {
+			t.Fatalf("buildCoreConfig(hardened): %v", err)
+		}
+		if rc := builtRouterConfig(t, built); rc.Script != "" {
+			t.Errorf("routing.script survived hardenConfig: %q", rc.Script)
+		}
+	})
+}
+
+// dns.script runs provider Lua on every DNS query, and dns.useSystemHosts reads
+// the device's /etc/hosts file from disk.
+func TestHardenConfigDropsDNSScriptAndSystemHosts(t *testing.T) {
+	const cfg = `{
+		"outbounds": [{"protocol": "freedom", "tag": "direct"}],
+		"dns": {
+			"servers": ["1.1.1.1"],
+			"SCRIPT": "function query(ctx) return nil end",
+			"USESYSTEMHOSTS": true
+		}
+	}`
+	plain, err := buildCoreConfig(cfg, "")
+	if err != nil {
+		t.Fatalf("buildCoreConfig(plain): %v", err)
+	}
+	if dc := builtDNSConfig(t, plain); dc.Script == "" {
+		t.Fatal("plain dns config has no script: test would prove nothing")
+	}
+
+	hardened, err := hardenConfig(cfg, proxyParams{}, false)
+	if err != nil {
+		t.Fatalf("hardenConfig: %v", err)
+	}
+	built, err := buildCoreConfig(hardened, "")
+	if err != nil {
+		t.Fatalf("buildCoreConfig(hardened): %v", err)
+	}
+	dc := builtDNSConfig(t, built)
+	if dc.Script != "" {
+		t.Errorf("dns.script survived hardenConfig: %q", dc.Script)
+	}
+	if strings.Contains(strings.ToLower(hardened), "usesystemhosts") {
+		t.Errorf("dns.useSystemHosts survived hardenConfig:\n%s", hardened)
+	}
+	if len(dc.StaticHosts) != 0 {
+		t.Errorf("dns.StaticHosts = %v, want empty (system hosts must not be loaded)", dc.StaticHosts)
 	}
 }

@@ -316,6 +316,31 @@ func dropFinalmaskPortMapping(cfg map[string]any) {
 	})
 }
 
+// dropRoutingHazards removes provider-controlled side effects from the routing
+// block:
+//   - routing.script: executes a provider-supplied Lua script on every
+//     connection (CPU/memory DoS risk under iOS's 50 MB limit);
+//   - routing.rules[].webhook: sends direct HTTP POSTs outside xray's routing
+//     (leaking metadata of direct/bypassed traffic from the user's real IP) and
+//     supports unix: socket URLs for local IPC / SSRF.
+func dropRoutingHazards(cfg map[string]any) {
+	forEachObject(cfg, []string{"routing"}, func(routing map[string]any) {
+		deleteKey(routing, "script")
+	})
+	forEachObject(cfg, []string{"routing", "rules", "[]"}, func(rule map[string]any) {
+		deleteKey(rule, "webhook")
+	})
+}
+
+// dropDNSHazards removes dns.script (provider Lua execution on every lookup)
+// and dns.useSystemHosts (reading the device's /etc/hosts file from disk).
+func dropDNSHazards(cfg map[string]any) {
+	forEachObject(cfg, []string{"dns"}, func(dns map[string]any) {
+		deleteKey(dns, "script")
+		deleteKey(dns, "useSystemHosts")
+	})
+}
+
 // forEachStreamSettings calls visit on every streamSettings of every outbound
 // and recursively on any nested downloadSettings inside xhttpSettings /
 // splithttpSettings (including inside their "extra" block).

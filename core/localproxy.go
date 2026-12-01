@@ -116,6 +116,8 @@ func hardenConfig(configJson string, p proxyParams, verbose bool) (string, error
 	dropTLSFilePaths(cfg)
 	dropOutboundSocketOverrides(cfg)
 	dropFinalmaskPortMapping(cfg)
+	dropRoutingHazards(cfg)
+	dropDNSHazards(cfg)
 	ensureTrafficCounters(cfg)
 
 	cfg["inbounds"] = localInbounds(p)
