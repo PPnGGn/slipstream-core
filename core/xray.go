@@ -83,6 +83,10 @@ func startXray(configJson string, assetDir string, httpSocket string) error {
 		_ = inst.Close()
 		return fmt.Errorf("failed to start xray: %w", err)
 	}
+	if httpSocket != "" {
+		// Restrict the Unix socket to the owner regardless of process umask.
+		_ = os.Chmod(httpSocket, 0o600)
+	}
 
 	InstallLogForwarding()
 	if !hasOutboundTag(coreConfig, OutboundTag) {

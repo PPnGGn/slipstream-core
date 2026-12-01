@@ -27,15 +27,19 @@ func dumpFileName(kind, name, ext string) (string, error) {
 	return kind + "-" + name + ext, nil
 }
 
-// writeDump creates dir/<kind>[-name]<ext>, fills it with write and returns
-// the file's path.
+// writeDump creates dir/<kind>[-name]<ext> with owner-only permissions (0600),
+// refusing to follow a symlink at the target path, fills it with write and
+// returns the file's path.
 func writeDump(dir, kind, name, ext string, write func(io.Writer) error) (string, error) {
 	file, err := dumpFileName(kind, name, ext)
 	if err != nil {
 		return "", err
 	}
 	path := filepath.Join(dir, file)
-	f, err := os.Create(path)
+	if fi, err := os.Lstat(path); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return "", fmt.Errorf("dump %q: refusing to overwrite symlink", path)
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
 	if err != nil {
 		return "", err
 	}

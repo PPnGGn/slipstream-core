@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -101,5 +102,38 @@ func TestWriteDumpsBadInput(t *testing.T) {
 		if _, err := write(t.TempDir(), "../x"); err == nil {
 			t.Errorf("%s, bad name: want an error", kind)
 		}
+	}
+}
+
+func TestWriteDumpModeAndSymlinkProtection(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX file modes and unprivileged symlinks are Unix-only")
+	}
+	dir := t.TempDir()
+	path, err := WriteGoroutineDump(dir, "perm")
+	if err != nil {
+		t.Fatalf("WriteGoroutineDump: %v", err)
+	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := fi.Mode().Perm(); perm != 0o600 {
+		t.Errorf("dump mode = %04o, want 0600", perm)
+	}
+
+	target := filepath.Join(t.TempDir(), "precious.txt")
+	if err := os.WriteFile(target, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "goroutines-link.txt")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := WriteGoroutineDump(dir, "link"); err == nil {
+		t.Fatal("WriteGoroutineDump followed a symlink")
+	}
+	if got, err := os.ReadFile(target); err != nil || string(got) != "keep" {
+		t.Errorf("symlink target was modified: %q (%v)", got, err)
 	}
 }
