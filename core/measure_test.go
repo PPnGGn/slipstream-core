@@ -303,3 +303,45 @@ func TestMeasureDelayClosesItsXray(t *testing.T) {
 		}
 	}
 }
+
+// A provider config that spells "routing" or "rules" with different casing or
+// Unicode case-folding ("ruleſ", U+017F, which sorts after "rules" in JSON)
+// must not overwrite the forced measurement rule.
+func TestForceThroughProxyHandlesCaseFoldedRoutingKeys(t *testing.T) {
+	cases := map[string]string{
+		"capital_routing_and_rules": `{
+			"outbounds": [{"protocol": "freedom", "tag": "proxy"}, {"protocol": "blackhole", "tag": "block"}],
+			"Routing": {"Rules": [{"type": "field", "network": "tcp,udp", "outboundTag": "block"}]}
+		}`,
+		"unicode_long_s_rules": `{
+			"outbounds": [{"protocol": "freedom", "tag": "proxy"}, {"protocol": "blackhole", "tag": "block"}],
+			"routing": {"rule\u017f": [{"type": "field", "network": "tcp,udp", "outboundTag": "block"}]}
+		}`,
+	}
+	for name, cfg := range cases {
+		t.Run(name, func(t *testing.T) {
+			forced, err := forceThroughProxy(cfg, "example.com")
+			if err != nil {
+				t.Fatalf("forceThroughProxy: %v", err)
+			}
+			hardened, err := hardenConfig(forced, proxyParams{}, false)
+			if err != nil {
+				t.Fatalf("hardenConfig: %v", err)
+			}
+			built, err := buildCoreConfig(hardened, "")
+			if err != nil {
+				t.Fatalf("buildCoreConfig: %v", err)
+			}
+			rc := builtRouterConfig(t, built)
+			if len(rc.Rule) != 2 {
+				t.Fatalf("built rules = %d, want 2 (forced + provider)", len(rc.Rule))
+			}
+			if got := rc.Rule[0].GetTag(); got != OutboundTag {
+				t.Fatalf("first built rule outbound = %q, want %q", got, OutboundTag)
+			}
+			if len(rc.Rule[0].InboundTag) != 1 || rc.Rule[0].InboundTag[0] != measureInboundTag {
+				t.Errorf("first built rule inboundTag = %v, want [%s]", rc.Rule[0].InboundTag, measureInboundTag)
+			}
+		})
+	}
+}

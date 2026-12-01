@@ -15,8 +15,13 @@ import (
 	"time"
 
 	xnet "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/session"
 	xcore "github.com/xtls/xray-core/core"
 )
+
+// measureInboundTag tags connections dialed by MeasureDelay so its forced
+// routing rule binds strictly to the measurement probe.
+const measureInboundTag = "__measure__"
 
 // measureMu lets one measurement run at a time. They are started by a tap,
 // the app queues them itself; this only keeps two of them from juggling the
@@ -110,7 +115,8 @@ func MeasureDelay(configJson, assetDir, rawURL string, timeoutMs int) (int64, er
 				if err != nil {
 					return nil, err
 				}
-				return xcore.Dial(ctx, inst, xnet.TCPDestination(xnet.ParseAddress(host), xnet.Port(port)))
+				dialCtx := session.ContextWithInbound(ctx, &session.Inbound{Tag: measureInboundTag})
+				return xcore.Dial(dialCtx, inst, xnet.TCPDestination(xnet.ParseAddress(host), xnet.Port(port)))
 			},
 			// A proxy of the system is not for this request.
 			Proxy: nil,
@@ -170,21 +176,36 @@ func forceThroughProxy(configJson, host string) (string, error) {
 		return "", errors.New("measure: config is not a JSON object")
 	}
 
-	rule := map[string]any{"type": "field", "outboundTag": OutboundTag}
+	dedupeFoldedKeys(cfg)
+
+	rule := map[string]any{
+		"type":        "field",
+		"inboundTag":  []any{measureInboundTag},
+		"outboundTag": OutboundTag,
+	}
 	if _, err := netip.ParseAddr(host); err == nil {
 		rule["ip"] = []any{host}
 	} else {
 		rule["domain"] = []any{"full:" + host}
 	}
 
-	routing, ok := cfg["routing"].(map[string]any)
-	if !ok {
-		if cfg["routing"] != nil {
+	var routing map[string]any
+	if rawRouting, ok := getFold(cfg, "routing"); ok && rawRouting != nil {
+		var isMap bool
+		routing, isMap = rawRouting.(map[string]any)
+		if !isMap {
 			return "", errors.New("measure: routing is not an object")
 		}
+	} else {
 		routing = map[string]any{}
 	}
-	rules, _ := routing["rules"].([]any)
+	deleteKey(cfg, "routing")
+
+	var rules []any
+	if rawRules, ok := getFold(routing, "rules"); ok {
+		rules, _ = rawRules.([]any)
+	}
+	deleteKey(routing, "rules")
 	routing["rules"] = append([]any{rule}, rules...)
 	cfg["routing"] = routing
 
