@@ -73,14 +73,30 @@ func relayUDP(uc adapter.UDPConn, p proxy.Proxy, manager *statistic.Manager, tim
 	} else {
 		remote = md.Addr()
 	}
-	pc = &symmetricNATConn{PacketConn: pc, src: md.SourceAddress(), dst: md.DestinationAddress()}
+	pc = &symmetricNATConn{
+		PacketConn: pc,
+		src:        md.SourceAddress(),
+		dst:        md.DestinationAddress(),
+		dstAddr:    netip.AddrPortFrom(md.DstIP.Unmap(), md.DstPort),
+	}
 
 	tunlog.Infof("[UDP] %s <-> %s", md.SourceAddress(), md.DestinationAddress())
 
+	// Closing the peer when either direction stops wakes the other goroutine's
+	// ReadFrom immediately instead of leaving it (and its 8 KB buffer + xray
+	// UDP context) blocked until timeout.
 	var wg sync.WaitGroup
 	wg.Add(2)
-	go func() { defer wg.Done(); copyDatagrams(pc, uc, remote, timeout) }()
-	go func() { defer wg.Done(); copyDatagrams(uc, pc, nil, timeout) }()
+	go func() {
+		defer wg.Done()
+		defer pc.Close()
+		copyDatagrams(pc, uc, remote, timeout)
+	}()
+	go func() {
+		defer wg.Done()
+		defer uc.Close()
+		copyDatagrams(uc, pc, nil, timeout)
+	}()
 	wg.Wait()
 }
 
@@ -117,19 +133,33 @@ func copyDatagrams(dst, src net.PacketConn, to net.Addr, timeout time.Duration) 
 // session was opened to.
 type symmetricNATConn struct {
 	net.PacketConn
-	src string
-	dst string
+	src     string
+	dst     string
+	dstAddr netip.AddrPort
 }
 
 func (c *symmetricNATConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	for {
 		n, from, err := c.PacketConn.ReadFrom(p)
-		if from != nil && from.String() != c.dst {
-			tunlog.Warnf("[UDP] symmetric NAT %s->%s: drop packet from %s", c.src, c.dst, from)
+		if err != nil {
+			return n, from, err
+		}
+		if from != nil && !c.matchesDst(from) {
+			tunlog.Debugf("[UDP] symmetric NAT %s->%s: drop packet from %s", c.src, c.dst, from)
 			continue
 		}
-		return n, from, err
+		return n, from, nil
 	}
+}
+
+func (c *symmetricNATConn) matchesDst(from net.Addr) bool {
+	if c.dstAddr.IsValid() {
+		addr, port := addrPortOf(from)
+		if addr.IsValid() {
+			return addr.Unmap() == c.dstAddr.Addr() && port == c.dstAddr.Port()
+		}
+	}
+	return from.String() == c.dst
 }
 
 func addrOf(a tcpip.Address) netip.Addr {

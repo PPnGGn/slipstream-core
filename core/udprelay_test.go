@@ -272,3 +272,49 @@ func TestRelayUDPSessionsAreCheap(t *testing.T) {
 		t.Errorf("an idle UDP session costs %d KB of heap, want well under the 128 KB of two 64 KB buffers", perSession>>10)
 	}
 }
+
+// Closing one side of a UDP session (e.g. closeRelayedConns on Stop or remote
+// error) must tear down the other direction right away instead of waiting for
+// the full UDP idle timeout.
+func TestRelayUDPEndsImmediatelyWhenOneSideCloses(t *testing.T) {
+	s := startRelay(t, 30*time.Second)
+
+	_ = s.remote.Close()
+
+	select {
+	case <-s.done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("relayUDP stayed blocked after the remote side closed")
+	}
+	if !s.app.isClosed() {
+		t.Error("app side was not closed when remote closed")
+	}
+}
+
+type errWithAddrConn struct {
+	net.PacketConn
+	from net.Addr
+	err  error
+}
+
+func (c errWithAddrConn) ReadFrom([]byte) (int, net.Addr, error) {
+	return 0, c.from, c.err
+}
+
+// If ReadFrom returns an error alongside a non-nil addr that does not match
+// dst, symmetricNATConn must return the error instead of looping forever.
+func TestSymmetricNATConnReturnsErrorWithMismatchedFrom(t *testing.T) {
+	wantErr := errors.New("socket closed")
+	stranger := net.UDPAddrFromAddrPort(netip.MustParseAddrPort("6.6.6.6:53"))
+	c := &symmetricNATConn{
+		PacketConn: errWithAddrConn{from: stranger, err: wantErr},
+		src:        "10.10.10.2:50000",
+		dst:        "8.8.8.8:53",
+		dstAddr:    netip.MustParseAddrPort("8.8.8.8:53"),
+	}
+
+	_, _, err := c.ReadFrom(make([]byte, 64))
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("ReadFrom() err = %v, want %v", err, wantErr)
+	}
+}
