@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/xjasonlyu/tun2socks/v2/core/device/iobased"
+	"github.com/xjasonlyu/tun2socks/v2/proxy/reject"
+	"github.com/xjasonlyu/tun2socks/v2/tunnel"
 	"github.com/xjasonlyu/tun2socks/v2/tunnel/statistic"
 )
 
@@ -219,5 +221,27 @@ func TestStopTunClosesRelayedConns(t *testing.T) {
 		if c.ID() == a.id || c.ID() == b.id {
 			t.Errorf("%s still tracked after StopTun", c.ID())
 		}
+	}
+}
+
+// tunnel.T() is a process-global singleton in tun2socks. If Stop leaves the
+// old *xrayProxy in tunnel.T(), the closed *xcore.Instance (including tens of
+// megabytes of geo matchers) stays pinned in the heap until the next session
+// finishes building its config.
+func TestStopReleasesTunnelProxyReference(t *testing.T) {
+	t.Cleanup(func() { _ = Stop() })
+
+	if err := StartIO(hardenSample, eofReadWriter{}, ""); err != nil {
+		t.Fatalf("StartIO: %v", err)
+	}
+	if _, ok := tunnel.T().Proxy().(*xrayProxy); !ok {
+		t.Fatalf("while running, tunnel.T().Proxy() = %T, want *xrayProxy", tunnel.T().Proxy())
+	}
+
+	if err := Stop(); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if _, ok := tunnel.T().Proxy().(*reject.Reject); !ok {
+		t.Errorf("after Stop, tunnel.T().Proxy() = %T, want *reject.Reject (old xrayProxy still pinned)", tunnel.T().Proxy())
 	}
 }
