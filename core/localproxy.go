@@ -108,6 +108,9 @@ func hardenConfig(configJson string, p proxyParams, verbose bool) (string, error
 
 	dedupeFoldedKeys(cfg)
 	keepAllowedBlocks(cfg)
+	if err := validateOutbounds(cfg); err != nil {
+		return "", err
+	}
 	dropOutboundReverse(cfg)
 	dropOutboundRedirect(cfg)
 	dropTLSFilePaths(cfg)

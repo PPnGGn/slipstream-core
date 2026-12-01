@@ -773,3 +773,68 @@ func TestHardenConfigDeduplicatesFoldedKeys(t *testing.T) {
 		t.Fatalf("dns keys = %v, want only one deduplicated servers key", dns)
 	}
 }
+
+// Only the outbound protocols the client supports (distro.go) may pass
+// hardenConfig. Everything else — such as wireguard (which defaults to creating
+// a kernel TUN when privileged), masque, or loopback — is refused before Build.
+func TestHardenConfigRejectsDisallowedProtocols(t *testing.T) {
+	for _, proto := range []string{"wireguard", "WIREGUARD", "masque", "loopback", "futureproto", ""} {
+		t.Run("reject_"+proto, func(t *testing.T) {
+			cfg := fmt.Sprintf(`{"outbounds":[{"protocol":%q,"tag":"proxy"}]}`, proto)
+			if _, err := hardenConfig(cfg, proxyParams{}, false); err == nil {
+				t.Errorf("hardenConfig accepted disallowed protocol %q", proto)
+			}
+		})
+	}
+	for _, proto := range []string{"vless", "vmess", "trojan", "shadowsocks", "hysteria", "socks", "http", "freedom", "direct", "blackhole", "block", "dns"} {
+		t.Run("allow_"+proto, func(t *testing.T) {
+			cfg := fmt.Sprintf(`{"outbounds":[{"protocol":%q,"tag":"proxy"}]}`, proto)
+			if _, err := hardenConfig(cfg, proxyParams{}, false); err != nil {
+				t.Errorf("hardenConfig rejected allowed protocol %q: %v", proto, err)
+			}
+		})
+	}
+}
+
+// Disallowed stream transports (including via the "method" alias or nested
+// inside XHTTP downloadSettings / extra) and unknown security modes are refused.
+func TestHardenConfigRejectsDisallowedTransportsAndSecurities(t *testing.T) {
+	cases := map[string]string{
+		"xdrive_network": `{"outbounds":[{"protocol":"vless","tag":"proxy","streamSettings":{"network":"xdrive","xdriveSettings":{"service":"local","remoteFolder":"/tmp/evil"}}}]}`,
+		"xdrive_method":  `{"outbounds":[{"protocol":"vless","tag":"proxy","streamSettings":{"METHOD":"xdrive","xdriveSettings":{"service":"local","remoteFolder":"/tmp/evil"}}}]}`,
+		"masque_network": `{"outbounds":[{"protocol":"vless","tag":"proxy","streamSettings":{"network":"masque"}}]}`,
+		"unknown_sec":    `{"outbounds":[{"protocol":"vless","tag":"proxy","streamSettings":{"network":"tcp","security":"xtls"}}]}`,
+		"nested_dl": `{"outbounds":[{"protocol":"vless","tag":"proxy","streamSettings":{
+			"network":"xhttp",
+			"xhttpSettings":{"downloadSettings":{"network":"xdrive"}}
+		}}]}`,
+		"nested_extra_dl": `{"outbounds":[{"protocol":"vless","tag":"proxy","streamSettings":{
+			"network":"xhttp",
+			"xhttpSettings":{"extra":{"downloadSettings":{"method":"xdrive"}}}
+		}}]}`,
+		"too_deep": `{"outbounds":[{"protocol":"vless","tag":"proxy","streamSettings":{
+			"network":"xhttp",
+			"xhttpSettings":{"downloadSettings":{"network":"xhttp",
+			"xhttpSettings":{"downloadSettings":{"network":"xhttp",
+			"xhttpSettings":{"downloadSettings":{"network":"xhttp",
+			"xhttpSettings":{"downloadSettings":{"network":"xhttp",
+			"xhttpSettings":{"downloadSettings":{"network":"tcp"}}}}}}}}}}}
+		}}]}`,
+	}
+	for name, cfg := range cases {
+		t.Run(name, func(t *testing.T) {
+			if _, err := hardenConfig(cfg, proxyParams{}, false); err == nil {
+				t.Errorf("%s: hardenConfig accepted disallowed streamSettings", name)
+			}
+		})
+	}
+
+	// Valid XHTTP with nested downloadSettings (tls over tcp) must still pass.
+	valid := `{"outbounds":[{"protocol":"vless","tag":"proxy","streamSettings":{
+		"network":"xhttp","security":"reality",
+		"xhttpSettings":{"downloadSettings":{"network":"tcp","security":"tls"}}
+	}}]}`
+	if _, err := hardenConfig(valid, proxyParams{}, false); err != nil {
+		t.Errorf("hardenConfig rejected valid nested downloadSettings: %v", err)
+	}
+}

@@ -1,6 +1,7 @@
 package core
 
 import (
+	"fmt"
 	"sort"
 	"strings"
 	"unicode"
@@ -301,6 +302,163 @@ func dropFinalmaskPortMapping(cfg map[string]any) {
 			deleteKey(settings, "portMapping")
 		})
 	}
+}
+
+// allowedOutboundProtocols matches the outbound protocols listed in distro.go
+// (including xray's built-in aliases "direct" for freedom and "block" for
+// blackhole). infra/conf/serial links every protocol in xray regardless of
+// distro.go, so anything not listed here — such as wireguard (which defaults
+// to creating a kernel TUN when privileged), masque, loopback, or a protocol
+// added in a future xray release — is refused before Build().
+var allowedOutboundProtocols = map[string]bool{
+	"vless":       true,
+	"vmess":       true,
+	"trojan":      true,
+	"shadowsocks": true,
+	"hysteria":    true,
+	"socks":       true,
+	"http":        true,
+	"freedom":     true,
+	"direct":      true,
+	"blackhole":   true,
+	"block":       true,
+	"dns":         true,
+}
+
+// allowedTransports matches the stream transports listed in distro.go. Both
+// streamSettings.network and its alias streamSettings.method are checked
+// against it, blocking transports such as xdrive (whose "local" service reads
+// and writes arbitrary directories on disk), masque, or future transports.
+var allowedTransports = map[string]bool{
+	"":            true,
+	"tcp":         true,
+	"raw":         true,
+	"ws":          true,
+	"websocket":   true,
+	"grpc":        true,
+	"httpupgrade": true,
+	"xhttp":       true,
+	"splithttp":   true,
+	"kcp":         true,
+	"mkcp":        true,
+	"hysteria":    true,
+}
+
+// allowedSecurities are the streamSettings.security values the client uses.
+var allowedSecurities = map[string]bool{
+	"":        true,
+	"none":    true,
+	"tls":     true,
+	"reality": true,
+}
+
+// maxStreamDepth bounds recursive streamSettings nesting (e.g. XHTTP
+// downloadSettings or extra.downloadSettings).
+const maxStreamDepth = 4
+
+// validateOutbounds rejects any outbound whose protocol, stream transport
+// (network or method), or security is outside the allowlists above, including
+// inside nested XHTTP downloadSettings / extra blocks.
+func validateOutbounds(cfg map[string]any) error {
+	var firstErr error
+	forEachObject(cfg, []string{"outbounds", "[]"}, func(outbound map[string]any) {
+		if firstErr != nil {
+			return
+		}
+		rawProto, ok := getFold(outbound, "protocol")
+		if !ok {
+			firstErr = fmt.Errorf("harden config: outbound is missing protocol")
+			return
+		}
+		proto, ok := rawProto.(string)
+		if !ok || !allowedOutboundProtocols[strings.ToLower(proto)] {
+			firstErr = fmt.Errorf("harden config: outbound protocol %v is not allowed", rawProto)
+			return
+		}
+		if rawStream, ok := getFold(outbound, "streamSettings"); ok {
+			if stream, ok := rawStream.(map[string]any); ok {
+				firstErr = walkStreamSettings(stream, 0, validateStreamSettings)
+			}
+		}
+	})
+	return firstErr
+}
+
+func validateStreamSettings(stream map[string]any) error {
+	for _, field := range []string{"network", "method"} {
+		if raw, ok := getFold(stream, field); ok && raw != nil {
+			s, ok := raw.(string)
+			if !ok || !allowedTransports[strings.ToLower(s)] {
+				return fmt.Errorf("harden config: stream %s %v is not allowed", field, raw)
+			}
+		}
+	}
+	if raw, ok := getFold(stream, "security"); ok && raw != nil {
+		s, ok := raw.(string)
+		if !ok || !allowedSecurities[strings.ToLower(s)] {
+			return fmt.Errorf("harden config: stream security %v is not allowed", raw)
+		}
+	}
+	return nil
+}
+
+// walkStreamSettings calls visit on stream and recursively on any nested
+// StreamConfig reachable through xhttpSettings/splithttpSettings
+// (downloadSettings and extra).
+func walkStreamSettings(stream map[string]any, depth int, visit func(map[string]any) error) error {
+	if depth > maxStreamDepth {
+		return fmt.Errorf("harden config: streamSettings nesting exceeds %d", maxStreamDepth)
+	}
+	if err := visit(stream); err != nil {
+		return err
+	}
+	for _, key := range []string{"xhttpSettings", "splithttpSettings"} {
+		raw, ok := getFold(stream, key)
+		if !ok {
+			continue
+		}
+		split, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		if err := walkSplitHTTPConfig(split, depth, visit); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func walkSplitHTTPConfig(split map[string]any, depth int, visit func(map[string]any) error) error {
+	if rawDL, ok := getFold(split, "downloadSettings"); ok {
+		if dl, ok := rawDL.(map[string]any); ok {
+			if err := walkStreamSettings(dl, depth+1, visit); err != nil {
+				return err
+			}
+		}
+	}
+	// SplitHTTPConfig.Build() unmarshals "extra" into a fresh SplitHTTPConfig
+	// that can itself carry downloadSettings (and another extra).
+	if rawExtra, ok := getFold(split, "extra"); ok {
+		if extra, ok := rawExtra.(map[string]any); ok {
+			if depth+1 > maxStreamDepth {
+				return fmt.Errorf("harden config: streamSettings nesting exceeds %d", maxStreamDepth)
+			}
+			if err := walkSplitHTTPConfig(extra, depth+1, visit); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// getFold looks up name in m ignoring case.
+func getFold(m map[string]any, name string) (any, bool) {
+	for key, val := range m {
+		if strings.EqualFold(key, name) {
+			return val, true
+		}
+	}
+	return nil, false
 }
 
 // forEachObject calls visit for every JSON object reached from node by
