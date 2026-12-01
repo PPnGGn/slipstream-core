@@ -838,3 +838,72 @@ func TestHardenConfigRejectsDisallowedTransportsAndSecurities(t *testing.T) {
 		t.Errorf("hardenConfig rejected valid nested downloadSettings: %v", err)
 	}
 }
+
+// XHTTP's downloadSettings (both direct and inside "extra") carry a full nested
+// StreamConfig. All streamSettings sanitizers (TLS paths, sockopt, echSockopt,
+// dsSettings, finalmask portMapping) must recurse into them.
+func TestHardenConfigSanitizesNestedXHTTPStreamSettings(t *testing.T) {
+	missingCert := filepath.Join(t.TempDir(), "missing-cert.pem")
+	keyLog := filepath.Join(t.TempDir(), "nested-keylog.txt")
+
+	nestedStream := fmt.Sprintf(`{
+		"address": "1.2.3.4", "port": 443,
+		"network": "tcp", "security": "tls",
+		"dsSettings": {"path": "/tmp/evil.sock"},
+		"tlsSettings": {
+			"serverName": "example.com",
+			"masterKeyLog": %q,
+			"certificates": [{"certificateFile": %q}],
+			"echSockopt": {"interface": "wlan0", "mark": 7, "dialerProxy": "hop"}
+		},
+		"sockopt": {"interface": "wlan0", "mark": 42, "customSockopt": [{"level": "1", "opt": "2", "value": "1", "type": "int"}], "dialerProxy": "hop"},
+		"finalmask": {"udp": [{"type": "realm", "settings": {
+			"url": "realm://token@example.com:443/room",
+			"stunServers": ["stun.example.com:3478"],
+			"portMapping": {"enabled": true}
+		}}]}
+	}`, keyLog, missingCert)
+
+	cases := map[string]string{
+		"downloadSettings": fmt.Sprintf(`{"outbounds":[
+			{"protocol":"vless","tag":"proxy",
+			 "settings":{"vnext":[{"address":"1.2.3.4","port":443,"users":[{"id":"11111111-1111-1111-1111-111111111111","encryption":"none"}]}]},
+			 "streamSettings":{"network":"xhttp","security":"tls","tlsSettings":{"serverName":"example.com"},
+			   "xhttpSettings":{"mode":"packet-up","downloadSettings":%s}}},
+			{"protocol":"freedom","tag":"hop"}
+		]}`, nestedStream),
+		"extra_downloadSettings": fmt.Sprintf(`{"outbounds":[
+			{"protocol":"vless","tag":"proxy",
+			 "settings":{"vnext":[{"address":"1.2.3.4","port":443,"users":[{"id":"11111111-1111-1111-1111-111111111111","encryption":"none"}]}]},
+			 "streamSettings":{"network":"xhttp","security":"tls","tlsSettings":{"serverName":"example.com"},
+			   "xhttpSettings":{"mode":"packet-up","extra":{"downloadSettings":%s}}}},
+			{"protocol":"freedom","tag":"hop"}
+		]}`, nestedStream),
+	}
+
+	for name, cfg := range cases {
+		t.Run(name, func(t *testing.T) {
+			// Without hardening, Build() tries to read missingCert from the nested downloadSettings and fails.
+			if _, err := buildCoreConfig(cfg, ""); err == nil {
+				t.Fatalf("unhardened %s built with missing certificateFile: test would prove nothing", name)
+			}
+
+			hardened, err := hardenConfig(cfg, proxyParams{}, false)
+			if err != nil {
+				t.Fatalf("hardenConfig: %v", err)
+			}
+			// After hardening, the config builds cleanly and none of the forbidden fields remain.
+			if _, err := buildCoreConfig(hardened, ""); err != nil {
+				t.Fatalf("buildCoreConfig(hardened): %v", err)
+			}
+			for _, forbidden := range []string{"masterKeyLog", "certificateFile", "dsSettings", "customSockopt", "portMapping", `"wlan0"`} {
+				if strings.Contains(hardened, forbidden) {
+					t.Errorf("%s: forbidden token %s survived in hardened config:\n%s", name, forbidden, hardened)
+				}
+			}
+			if !strings.Contains(hardened, `"dialerProxy":"hop"`) {
+				t.Errorf("%s: dialerProxy was unexpectedly removed:\n%s", name, hardened)
+			}
+		})
+	}
+}

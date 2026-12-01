@@ -224,50 +224,62 @@ func dropOutboundRedirect(cfg map[string]any) {
 }
 
 // dropTLSFilePaths removes local file paths from tlsSettings and
-// realitySettings of every outbound: masterKeyLog (which makes xray open and
-// append TLS session keys to a file of the provider's choice) and
-// certificateFile / keyFile inside tlsSettings.certificates (which make xray
-// read files from the phone's disk at Build time). Certificate entries left
-// without an inline "certificate" are dropped so xray does not fail on the
-// emptied entry.
+// realitySettings of every outbound (including nested XHTTP downloadSettings
+// and extra): masterKeyLog (which makes xray open and append TLS session keys
+// to a file of the provider's choice) and certificateFile / keyFile inside
+// tlsSettings.certificates (which make xray read files from the phone's disk at
+// Build time). Certificate entries left without an inline "certificate" are
+// dropped so xray does not fail on the emptied entry.
 func dropTLSFilePaths(cfg map[string]any) {
-	for _, sec := range []string{"tlsSettings", "realitySettings"} {
-		forEachObject(cfg, []string{"outbounds", "[]", "streamSettings", sec}, func(s map[string]any) {
-			deleteKey(s, "masterKeyLog")
-		})
-	}
-	forEachObject(cfg, []string{"outbounds", "[]", "streamSettings", "tlsSettings"}, func(tls map[string]any) {
-		for key, raw := range tls {
-			if !strings.EqualFold(key, "certificates") {
-				continue
-			}
-			certs, ok := raw.([]any)
-			if !ok {
-				continue
-			}
-			kept := make([]any, 0, len(certs))
-			for _, item := range certs {
-				cert, ok := item.(map[string]any)
-				if !ok {
-					kept = append(kept, item)
+	forEachStreamSettings(cfg, func(stream map[string]any) {
+		for _, sec := range []string{"tlsSettings", "realitySettings"} {
+			forEachObject(stream, []string{sec}, func(s map[string]any) {
+				deleteKey(s, "masterKeyLog")
+			})
+		}
+		forEachObject(stream, []string{"tlsSettings"}, func(tls map[string]any) {
+			for key, raw := range tls {
+				if !strings.EqualFold(key, "certificates") {
 					continue
 				}
-				deleteKey(cert, "certificateFile")
-				deleteKey(cert, "keyFile")
-				if hasKey(cert, "certificate") {
-					kept = append(kept, cert)
+				certs, ok := raw.([]any)
+				if !ok {
+					continue
 				}
+				kept := make([]any, 0, len(certs))
+				for _, item := range certs {
+					cert, ok := item.(map[string]any)
+					if !ok {
+						kept = append(kept, item)
+						continue
+					}
+					deleteKey(cert, "certificateFile")
+					deleteKey(cert, "keyFile")
+					if hasKey(cert, "certificate") {
+						kept = append(kept, cert)
+					}
+				}
+				tls[key] = kept
 			}
-			tls[key] = kept
-		}
+		})
 	})
 }
 
+var forbiddenSockoptFields = []string{"interface", "mark", "tproxy", "customSockopt", "bindAddress", "bindPort"}
+
+func sanitizeSockopt(sockopt map[string]any) {
+	for _, field := range forbiddenSockoptFields {
+		deleteKey(sockopt, field)
+	}
+}
+
 // dropOutboundSocketOverrides removes low-level socket and local-interface
-// bindings from every outbound:
+// bindings from every outbound (including nested XHTTP downloadSettings / extra
+// and tlsSettings.echSockopt):
 //   - sendThrough: binds the outbound dialer to a local IP or Unix socket path;
-//   - streamSettings.dsSettings: Unix domain socket transport on the phone;
-//   - streamSettings.sockopt.{interface,mark,tproxy,customSockopt,bindAddress,bindPort}:
+//   - streamSettings.{dsSettings,xdriveSettings,masqueSettings}: disallowed
+//     transport settings (defense in depth alongside allowedTransports);
+//   - sockopt / tlsSettings.echSockopt.{interface,mark,tproxy,customSockopt,bindAddress,bindPort}:
 //     binds to a specific network interface, sets SO_MARK/tproxy, or invokes
 //     arbitrary setsockopt syscalls.
 //
@@ -276,18 +288,17 @@ func dropOutboundSocketOverrides(cfg map[string]any) {
 	forEachObject(cfg, []string{"outbounds", "[]"}, func(outbound map[string]any) {
 		deleteKey(outbound, "sendThrough")
 	})
-	forEachObject(cfg, []string{"outbounds", "[]", "streamSettings"}, func(stream map[string]any) {
-		deleteKey(stream, "dsSettings")
-	})
-	forEachObject(cfg, []string{"outbounds", "[]", "streamSettings", "sockopt"}, func(sockopt map[string]any) {
-		for _, field := range []string{"interface", "mark", "tproxy", "customSockopt", "bindAddress", "bindPort"} {
-			deleteKey(sockopt, field)
+	forEachStreamSettings(cfg, func(stream map[string]any) {
+		for _, key := range []string{"dsSettings", "xdriveSettings", "masqueSettings"} {
+			deleteKey(stream, key)
 		}
+		forEachObject(stream, []string{"sockopt"}, sanitizeSockopt)
+		forEachObject(stream, []string{"tlsSettings", "echSockopt"}, sanitizeSockopt)
 	})
 }
 
 // dropFinalmaskPortMapping removes "portMapping" from the settings of every
-// finalmask of every outbound.
+// finalmask of every outbound (including nested XHTTP downloadSettings / extra).
 //
 // The realm mask can ask the user's router for a port mapping (UPnP or
 // NAT-PMP) when the transport starts. That opens a port on the router, from
@@ -296,12 +307,25 @@ func dropOutboundSocketOverrides(cfg map[string]any) {
 // connection for its lifetime and is the provider's choice, not the user's.
 // The realm mask keeps working without it.
 func dropFinalmaskPortMapping(cfg map[string]any) {
-	for _, layer := range []string{"tcp", "udp"} {
-		path := []string{"outbounds", "[]", "streamSettings", "finalmask", layer, "[]", "settings"}
-		forEachObject(cfg, path, func(settings map[string]any) {
-			deleteKey(settings, "portMapping")
+	forEachStreamSettings(cfg, func(stream map[string]any) {
+		for _, layer := range []string{"tcp", "udp"} {
+			forEachObject(stream, []string{"finalmask", layer, "[]", "settings"}, func(settings map[string]any) {
+				deleteKey(settings, "portMapping")
+			})
+		}
+	})
+}
+
+// forEachStreamSettings calls visit on every streamSettings of every outbound
+// and recursively on any nested downloadSettings inside xhttpSettings /
+// splithttpSettings (including inside their "extra" block).
+func forEachStreamSettings(cfg map[string]any, visit func(map[string]any)) {
+	forEachObject(cfg, []string{"outbounds", "[]", "streamSettings"}, func(stream map[string]any) {
+		_ = walkStreamSettings(stream, 0, func(s map[string]any) error {
+			visit(s)
+			return nil
 		})
-	}
+	})
 }
 
 // allowedOutboundProtocols matches the outbound protocols listed in distro.go
