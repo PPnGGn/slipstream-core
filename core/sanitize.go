@@ -3,7 +3,72 @@ package core
 import (
 	"sort"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
+
+// foldKey maps s to a canonical string such that foldKey(a) == foldKey(b)
+// whenever strings.EqualFold(a, b) is true (the same simple Unicode case
+// folding encoding/json uses to match struct fields, where e.g. 'ſ' U+017F
+// folds to 's' and 'K' U+212A folds to 'k').
+func foldKey(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if r < utf8.RuneSelf {
+			if r >= 'a' && r <= 'z' {
+				r -= 'a' - 'A'
+			}
+			b.WriteByte(byte(r))
+			continue
+		}
+		minRune := r
+		for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
+			if f < minRune {
+				minRune = f
+			}
+		}
+		b.WriteRune(minRune)
+	}
+	return b.String()
+}
+
+// dedupeFoldedKeys walks a decoded JSON tree and ensures no object keeps two
+// keys that match under simple Unicode case folding.
+//
+// encoding/json matches struct fields case-insensitively and applies keys in
+// serialized order, so a duplicate spelling that sorts after the canonical key
+// (such as "ruleſ" after "rules") can overwrite what a sanitizer or caller
+// inspected or wrote under the first spelling. Keeping only the first spelling
+// in sorted order makes the tree unambiguous and deterministic.
+func dedupeFoldedKeys(node any) {
+	switch v := node.(type) {
+	case map[string]any:
+		if len(v) > 1 {
+			keys := make([]string, 0, len(v))
+			for k := range v {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			seen := make(map[string]struct{}, len(keys))
+			for _, k := range keys {
+				fk := foldKey(k)
+				if _, dup := seen[fk]; dup {
+					delete(v, k)
+					continue
+				}
+				seen[fk] = struct{}{}
+			}
+		}
+		for _, child := range v {
+			dedupeFoldedKeys(child)
+		}
+	case []any:
+		for _, item := range v {
+			dedupeFoldedKeys(item)
+		}
+	}
+}
 
 // allowedBlocks are the only top-level blocks of a provider config that reach
 // xray. Everything else is removed, whether xray knows it today or only learns

@@ -106,6 +106,7 @@ func hardenConfig(configJson string, p proxyParams, verbose bool) (string, error
 		return "", fmt.Errorf("harden config: config is not a JSON object")
 	}
 
+	dedupeFoldedKeys(cfg)
 	keepAllowedBlocks(cfg)
 	dropOutboundReverse(cfg)
 	dropOutboundRedirect(cfg)

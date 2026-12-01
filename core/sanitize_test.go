@@ -710,3 +710,66 @@ func TestBuildHardenedConfigLeavesEnvironmentAlone(t *testing.T) {
 		t.Errorf("%s = %q after building the config: the provider changed the process environment", canary, got)
 	}
 }
+
+func TestFoldKeyMatchesEqualFold(t *testing.T) {
+	pairs := [][2]string{
+		{"rules", "RULES"},
+		{"rules", "ruleſ"},     // U+017F Latin small letter long s folds to 's'
+		{"network", "networK"}, // U+212A Kelvin sign folds to 'k'
+		{"fakeDns", "fakedns"},
+	}
+	for _, pair := range pairs {
+		a, b := pair[0], pair[1]
+		if !strings.EqualFold(a, b) {
+			t.Fatalf("test bug: %q and %q do not EqualFold", a, b)
+		}
+		if foldKey(a) != foldKey(b) {
+			t.Errorf("foldKey(%q) = %q, foldKey(%q) = %q; want equal", a, foldKey(a), b, foldKey(b))
+		}
+	}
+	if foldKey("rules") == foldKey("routing") {
+		t.Errorf("unrelated keys folded to the same value %q", foldKey("rules"))
+	}
+}
+
+// A config with duplicate spellings of the same key (ASCII case or Unicode
+// simple folding like "ruleſ" alongside "rules") must leave only one spelling
+// per object after hardenConfig, deterministically, at any nesting depth.
+func TestHardenConfigDeduplicatesFoldedKeys(t *testing.T) {
+	const cfg = `{
+		"outbounds": [{"protocol": "freedom", "tag": "proxy"}],
+		"routing": {
+			"rules": [{"type": "field", "outboundTag": "proxy"}],
+			"rule\u017f": [{"type": "field", "outboundTag": "direct"}]
+		},
+		"dns": {
+			"servers": ["1.1.1.1"],
+			"Servers": ["8.8.8.8"]
+		}
+	}`
+
+	out, err := hardenConfig(cfg, proxyParams{}, false)
+	if err != nil {
+		t.Fatalf("hardenConfig: %v", err)
+	}
+	var after map[string]any
+	if err := json.Unmarshal([]byte(out), &after); err != nil {
+		t.Fatalf("decode hardened: %v", err)
+	}
+
+	routing, _ := after["routing"].(map[string]any)
+	if len(routing) != 1 {
+		t.Fatalf("routing keys = %v, want only one deduplicated rules key", routing)
+	}
+	if _, hasUnicode := routing["rule\u017f"]; hasUnicode {
+		t.Errorf("duplicate Unicode-folded key ruleſ survived hardenConfig: %v", routing)
+	}
+	if _, hasRules := routing["rules"]; !hasRules {
+		t.Errorf("canonical key rules was lost: %v", routing)
+	}
+
+	dns, _ := after["dns"].(map[string]any)
+	if len(dns) != 1 {
+		t.Fatalf("dns keys = %v, want only one deduplicated servers key", dns)
+	}
+}
