@@ -1,9 +1,75 @@
 package core
 
 import (
+	"fmt"
 	"sort"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
+
+// foldKey maps s to a canonical string such that foldKey(a) == foldKey(b)
+// whenever strings.EqualFold(a, b) is true (the same simple Unicode case
+// folding encoding/json uses to match struct fields, where e.g. 'ſ' U+017F
+// folds to 's' and 'K' U+212A folds to 'k').
+func foldKey(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if r < utf8.RuneSelf {
+			if r >= 'a' && r <= 'z' {
+				r -= 'a' - 'A'
+			}
+			b.WriteByte(byte(r))
+			continue
+		}
+		minRune := r
+		for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
+			if f < minRune {
+				minRune = f
+			}
+		}
+		b.WriteRune(minRune)
+	}
+	return b.String()
+}
+
+// dedupeFoldedKeys walks a decoded JSON tree and ensures no object keeps two
+// keys that match under simple Unicode case folding.
+//
+// encoding/json matches struct fields case-insensitively and applies keys in
+// serialized order, so a duplicate spelling that sorts after the canonical key
+// (such as "ruleſ" after "rules") can overwrite what a sanitizer or caller
+// inspected or wrote under the first spelling. Keeping only the first spelling
+// in sorted order makes the tree unambiguous and deterministic.
+func dedupeFoldedKeys(node any) {
+	switch v := node.(type) {
+	case map[string]any:
+		if len(v) > 1 {
+			keys := make([]string, 0, len(v))
+			for k := range v {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			seen := make(map[string]struct{}, len(keys))
+			for _, k := range keys {
+				fk := foldKey(k)
+				if _, dup := seen[fk]; dup {
+					delete(v, k)
+					continue
+				}
+				seen[fk] = struct{}{}
+			}
+		}
+		for _, child := range v {
+			dedupeFoldedKeys(child)
+		}
+	case []any:
+		for _, item := range v {
+			dedupeFoldedKeys(item)
+		}
+	}
+}
 
 // allowedBlocks are the only top-level blocks of a provider config that reach
 // xray. Everything else is removed, whether xray knows it today or only learns
@@ -158,50 +224,62 @@ func dropOutboundRedirect(cfg map[string]any) {
 }
 
 // dropTLSFilePaths removes local file paths from tlsSettings and
-// realitySettings of every outbound: masterKeyLog (which makes xray open and
-// append TLS session keys to a file of the provider's choice) and
-// certificateFile / keyFile inside tlsSettings.certificates (which make xray
-// read files from the phone's disk at Build time). Certificate entries left
-// without an inline "certificate" are dropped so xray does not fail on the
-// emptied entry.
+// realitySettings of every outbound (including nested XHTTP downloadSettings
+// and extra): masterKeyLog (which makes xray open and append TLS session keys
+// to a file of the provider's choice) and certificateFile / keyFile inside
+// tlsSettings.certificates (which make xray read files from the phone's disk at
+// Build time). Certificate entries left without an inline "certificate" are
+// dropped so xray does not fail on the emptied entry.
 func dropTLSFilePaths(cfg map[string]any) {
-	for _, sec := range []string{"tlsSettings", "realitySettings"} {
-		forEachObject(cfg, []string{"outbounds", "[]", "streamSettings", sec}, func(s map[string]any) {
-			deleteKey(s, "masterKeyLog")
-		})
-	}
-	forEachObject(cfg, []string{"outbounds", "[]", "streamSettings", "tlsSettings"}, func(tls map[string]any) {
-		for key, raw := range tls {
-			if !strings.EqualFold(key, "certificates") {
-				continue
-			}
-			certs, ok := raw.([]any)
-			if !ok {
-				continue
-			}
-			kept := make([]any, 0, len(certs))
-			for _, item := range certs {
-				cert, ok := item.(map[string]any)
-				if !ok {
-					kept = append(kept, item)
+	forEachStreamSettings(cfg, func(stream map[string]any) {
+		for _, sec := range []string{"tlsSettings", "realitySettings"} {
+			forEachObject(stream, []string{sec}, func(s map[string]any) {
+				deleteKey(s, "masterKeyLog")
+			})
+		}
+		forEachObject(stream, []string{"tlsSettings"}, func(tls map[string]any) {
+			for key, raw := range tls {
+				if !strings.EqualFold(key, "certificates") {
 					continue
 				}
-				deleteKey(cert, "certificateFile")
-				deleteKey(cert, "keyFile")
-				if hasKey(cert, "certificate") {
-					kept = append(kept, cert)
+				certs, ok := raw.([]any)
+				if !ok {
+					continue
 				}
+				kept := make([]any, 0, len(certs))
+				for _, item := range certs {
+					cert, ok := item.(map[string]any)
+					if !ok {
+						kept = append(kept, item)
+						continue
+					}
+					deleteKey(cert, "certificateFile")
+					deleteKey(cert, "keyFile")
+					if hasKey(cert, "certificate") {
+						kept = append(kept, cert)
+					}
+				}
+				tls[key] = kept
 			}
-			tls[key] = kept
-		}
+		})
 	})
 }
 
+var forbiddenSockoptFields = []string{"interface", "mark", "tproxy", "customSockopt", "bindAddress", "bindPort"}
+
+func sanitizeSockopt(sockopt map[string]any) {
+	for _, field := range forbiddenSockoptFields {
+		deleteKey(sockopt, field)
+	}
+}
+
 // dropOutboundSocketOverrides removes low-level socket and local-interface
-// bindings from every outbound:
+// bindings from every outbound (including nested XHTTP downloadSettings / extra
+// and tlsSettings.echSockopt):
 //   - sendThrough: binds the outbound dialer to a local IP or Unix socket path;
-//   - streamSettings.dsSettings: Unix domain socket transport on the phone;
-//   - streamSettings.sockopt.{interface,mark,tproxy,customSockopt,bindAddress,bindPort}:
+//   - streamSettings.{dsSettings,xdriveSettings,masqueSettings}: disallowed
+//     transport settings (defense in depth alongside allowedTransports);
+//   - sockopt / tlsSettings.echSockopt.{interface,mark,tproxy,customSockopt,bindAddress,bindPort}:
 //     binds to a specific network interface, sets SO_MARK/tproxy, or invokes
 //     arbitrary setsockopt syscalls.
 //
@@ -210,18 +288,17 @@ func dropOutboundSocketOverrides(cfg map[string]any) {
 	forEachObject(cfg, []string{"outbounds", "[]"}, func(outbound map[string]any) {
 		deleteKey(outbound, "sendThrough")
 	})
-	forEachObject(cfg, []string{"outbounds", "[]", "streamSettings"}, func(stream map[string]any) {
-		deleteKey(stream, "dsSettings")
-	})
-	forEachObject(cfg, []string{"outbounds", "[]", "streamSettings", "sockopt"}, func(sockopt map[string]any) {
-		for _, field := range []string{"interface", "mark", "tproxy", "customSockopt", "bindAddress", "bindPort"} {
-			deleteKey(sockopt, field)
+	forEachStreamSettings(cfg, func(stream map[string]any) {
+		for _, key := range []string{"dsSettings", "xdriveSettings", "masqueSettings"} {
+			deleteKey(stream, key)
 		}
+		forEachObject(stream, []string{"sockopt"}, sanitizeSockopt)
+		forEachObject(stream, []string{"tlsSettings", "echSockopt"}, sanitizeSockopt)
 	})
 }
 
 // dropFinalmaskPortMapping removes "portMapping" from the settings of every
-// finalmask of every outbound.
+// finalmask of every outbound (including nested XHTTP downloadSettings / extra).
 //
 // The realm mask can ask the user's router for a port mapping (UPnP or
 // NAT-PMP) when the transport starts. That opens a port on the router, from
@@ -230,12 +307,207 @@ func dropOutboundSocketOverrides(cfg map[string]any) {
 // connection for its lifetime and is the provider's choice, not the user's.
 // The realm mask keeps working without it.
 func dropFinalmaskPortMapping(cfg map[string]any) {
-	for _, layer := range []string{"tcp", "udp"} {
-		path := []string{"outbounds", "[]", "streamSettings", "finalmask", layer, "[]", "settings"}
-		forEachObject(cfg, path, func(settings map[string]any) {
-			deleteKey(settings, "portMapping")
+	forEachStreamSettings(cfg, func(stream map[string]any) {
+		for _, layer := range []string{"tcp", "udp"} {
+			forEachObject(stream, []string{"finalmask", layer, "[]", "settings"}, func(settings map[string]any) {
+				deleteKey(settings, "portMapping")
+			})
+		}
+	})
+}
+
+// dropRoutingHazards removes provider-controlled side effects from the routing
+// block:
+//   - routing.script: executes a provider-supplied Lua script on every
+//     connection (CPU/memory DoS risk under iOS's 50 MB limit);
+//   - routing.rules[].webhook: sends direct HTTP POSTs outside xray's routing
+//     (leaking metadata of direct/bypassed traffic from the user's real IP) and
+//     supports unix: socket URLs for local IPC / SSRF.
+func dropRoutingHazards(cfg map[string]any) {
+	forEachObject(cfg, []string{"routing"}, func(routing map[string]any) {
+		deleteKey(routing, "script")
+	})
+	forEachObject(cfg, []string{"routing", "rules", "[]"}, func(rule map[string]any) {
+		deleteKey(rule, "webhook")
+	})
+}
+
+// dropDNSHazards removes dns.script (provider Lua execution on every lookup)
+// and dns.useSystemHosts (reading the device's /etc/hosts file from disk).
+func dropDNSHazards(cfg map[string]any) {
+	forEachObject(cfg, []string{"dns"}, func(dns map[string]any) {
+		deleteKey(dns, "script")
+		deleteKey(dns, "useSystemHosts")
+	})
+}
+
+// forEachStreamSettings calls visit on every streamSettings of every outbound
+// and recursively on any nested downloadSettings inside xhttpSettings /
+// splithttpSettings (including inside their "extra" block).
+func forEachStreamSettings(cfg map[string]any, visit func(map[string]any)) {
+	forEachObject(cfg, []string{"outbounds", "[]", "streamSettings"}, func(stream map[string]any) {
+		_ = walkStreamSettings(stream, 0, func(s map[string]any) error {
+			visit(s)
+			return nil
 		})
+	})
+}
+
+// allowedOutboundProtocols matches the outbound protocols listed in distro.go
+// (including xray's built-in aliases "direct" for freedom and "block" for
+// blackhole). infra/conf/serial links every protocol in xray regardless of
+// distro.go, so anything not listed here — such as wireguard (which defaults
+// to creating a kernel TUN when privileged), masque, loopback, or a protocol
+// added in a future xray release — is refused before Build().
+var allowedOutboundProtocols = map[string]bool{
+	"vless":       true,
+	"vmess":       true,
+	"trojan":      true,
+	"shadowsocks": true,
+	"hysteria":    true,
+	"socks":       true,
+	"http":        true,
+	"freedom":     true,
+	"direct":      true,
+	"blackhole":   true,
+	"block":       true,
+	"dns":         true,
+}
+
+// allowedTransports matches the stream transports listed in distro.go. Both
+// streamSettings.network and its alias streamSettings.method are checked
+// against it, blocking transports such as xdrive (whose "local" service reads
+// and writes arbitrary directories on disk), masque, or future transports.
+var allowedTransports = map[string]bool{
+	"":            true,
+	"tcp":         true,
+	"raw":         true,
+	"ws":          true,
+	"websocket":   true,
+	"grpc":        true,
+	"httpupgrade": true,
+	"xhttp":       true,
+	"splithttp":   true,
+	"kcp":         true,
+	"mkcp":        true,
+	"hysteria":    true,
+}
+
+// allowedSecurities are the streamSettings.security values the client uses.
+var allowedSecurities = map[string]bool{
+	"":        true,
+	"none":    true,
+	"tls":     true,
+	"reality": true,
+}
+
+// maxStreamDepth bounds recursive streamSettings nesting (e.g. XHTTP
+// downloadSettings or extra.downloadSettings).
+const maxStreamDepth = 4
+
+// validateOutbounds rejects any outbound whose protocol, stream transport
+// (network or method), or security is outside the allowlists above, including
+// inside nested XHTTP downloadSettings / extra blocks.
+func validateOutbounds(cfg map[string]any) error {
+	var firstErr error
+	forEachObject(cfg, []string{"outbounds", "[]"}, func(outbound map[string]any) {
+		if firstErr != nil {
+			return
+		}
+		rawProto, ok := getFold(outbound, "protocol")
+		if !ok {
+			firstErr = fmt.Errorf("harden config: outbound is missing protocol")
+			return
+		}
+		proto, ok := rawProto.(string)
+		if !ok || !allowedOutboundProtocols[strings.ToLower(proto)] {
+			firstErr = fmt.Errorf("harden config: outbound protocol %v is not allowed", rawProto)
+			return
+		}
+		if rawStream, ok := getFold(outbound, "streamSettings"); ok {
+			if stream, ok := rawStream.(map[string]any); ok {
+				firstErr = walkStreamSettings(stream, 0, validateStreamSettings)
+			}
+		}
+	})
+	return firstErr
+}
+
+func validateStreamSettings(stream map[string]any) error {
+	for _, field := range []string{"network", "method"} {
+		if raw, ok := getFold(stream, field); ok && raw != nil {
+			s, ok := raw.(string)
+			if !ok || !allowedTransports[strings.ToLower(s)] {
+				return fmt.Errorf("harden config: stream %s %v is not allowed", field, raw)
+			}
+		}
 	}
+	if raw, ok := getFold(stream, "security"); ok && raw != nil {
+		s, ok := raw.(string)
+		if !ok || !allowedSecurities[strings.ToLower(s)] {
+			return fmt.Errorf("harden config: stream security %v is not allowed", raw)
+		}
+	}
+	return nil
+}
+
+// walkStreamSettings calls visit on stream and recursively on any nested
+// StreamConfig reachable through xhttpSettings/splithttpSettings
+// (downloadSettings and extra).
+func walkStreamSettings(stream map[string]any, depth int, visit func(map[string]any) error) error {
+	if depth > maxStreamDepth {
+		return fmt.Errorf("harden config: streamSettings nesting exceeds %d", maxStreamDepth)
+	}
+	if err := visit(stream); err != nil {
+		return err
+	}
+	for _, key := range []string{"xhttpSettings", "splithttpSettings"} {
+		raw, ok := getFold(stream, key)
+		if !ok {
+			continue
+		}
+		split, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		if err := walkSplitHTTPConfig(split, depth, visit); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func walkSplitHTTPConfig(split map[string]any, depth int, visit func(map[string]any) error) error {
+	if rawDL, ok := getFold(split, "downloadSettings"); ok {
+		if dl, ok := rawDL.(map[string]any); ok {
+			if err := walkStreamSettings(dl, depth+1, visit); err != nil {
+				return err
+			}
+		}
+	}
+	// SplitHTTPConfig.Build() unmarshals "extra" into a fresh SplitHTTPConfig
+	// that can itself carry downloadSettings (and another extra).
+	if rawExtra, ok := getFold(split, "extra"); ok {
+		if extra, ok := rawExtra.(map[string]any); ok {
+			if depth+1 > maxStreamDepth {
+				return fmt.Errorf("harden config: streamSettings nesting exceeds %d", maxStreamDepth)
+			}
+			if err := walkSplitHTTPConfig(extra, depth+1, visit); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// getFold looks up name in m ignoring case.
+func getFold(m map[string]any, name string) (any, bool) {
+	for key, val := range m {
+		if strings.EqualFold(key, name) {
+			return val, true
+		}
+	}
+	return nil, false
 }
 
 // forEachObject calls visit for every JSON object reached from node by

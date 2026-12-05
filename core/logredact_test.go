@@ -24,6 +24,12 @@ func TestRedactDestinations(t *testing.T) {
 		{"a version is not an address", "Xray 26.10.17 started", "Xray 26.10.17 started"},
 		{"a time is not an address", "stopped at 21:06:33", "stopped at 21:06:33"},
 		{"two on a line", "udp:a.example:53 and tcp:b.example:443", "udp:<addr> and tcp:<addr>"},
+		{"http url without port", `Get "https://secret.example/xhttp?token=abc": EOF`, `Get "https://<addr>": EOF`},
+		{"wss url without port", `dial wss://cdn.example/ws: bad handshake`, `dial wss://<addr>: bad handshake`},
+		{"ipv6 with zone id", `[TCP] dial [fe80::1%wlan0]:443: no route to host`, `[TCP] dial <addr>: no route to host`},
+		{"xray ipv6 with zone id", `dial tcp:[fe80::1%en0]:443 > failed`, `dial tcp:<addr> > failed`},
+		{"dns lookup bare domain", `lookup secret.example on 8.8.8.8:53: no such host`, `lookup <addr> on <addr>: no such host`},
+		{"x509 cert hostnames", `tls: failed to verify certificate: x509: certificate is valid for *.cdn.example, not secret.example`, `tls: failed to verify certificate: x509: certificate is valid for <addr>`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

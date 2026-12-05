@@ -8,6 +8,7 @@ import (
 	"github.com/xjasonlyu/tun2socks/v2/core/device/iobased"
 	"github.com/xjasonlyu/tun2socks/v2/core/option"
 	"github.com/xjasonlyu/tun2socks/v2/proxy"
+	"github.com/xjasonlyu/tun2socks/v2/proxy/reject"
 	"github.com/xjasonlyu/tun2socks/v2/tunnel"
 	"github.com/xjasonlyu/tun2socks/v2/tunnel/statistic"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
@@ -304,12 +305,14 @@ func stopTun() {
 	closeRelayedConns()
 }
 
-// closeRelayedConns closes every connection tun2socks still relays. Stopping
-// the device and stack does not end them, and each keeps its SOCKS connection
-// to the stopped xray open — and through it the whole old instance:
-// dispatcher, router, geo matchers (~35 MB on a geo config). A keep-alive
-// connection can hold that for minutes after a server switch.
+// closeRelayedConns drops the global tunnel's reference to the session's
+// xrayProxy and closes every connection tun2socks still relays. Stopping the
+// device and stack does not end them, and both tunnel.T().proxy and open
+// relayed connections would keep the stopped xray instance — dispatcher,
+// router, geo matchers (~35–60 MB on a geo config) — alive in the heap after
+// Stop() and during the next Start()'s config build.
 func closeRelayedConns() {
+	tunnel.T().SetProxy(&reject.Reject{})
 	for _, c := range statistic.DefaultManager.Snapshot().Connections {
 		_ = c.Close()
 	}
@@ -393,9 +396,11 @@ func waitWithTimeout(what string, wait func(), timeout time.Duration) {
 		wait()
 		close(done)
 	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
 	select {
 	case <-done:
-	case <-time.After(timeout):
+	case <-timer.C:
 		LogError(what+": wait timed out; read side likely still blocked", "iobridge")
 	}
 }

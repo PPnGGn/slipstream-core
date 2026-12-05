@@ -154,8 +154,8 @@ func TestHTTPProxyOnASocketNeedsThePassword(t *testing.T) {
 		t.Errorf("with the session password: status %d, want 200", got)
 	}
 
-	if fi, err := os.Stat(sock); err != nil || fi.Mode().Perm()&0o002 != 0 {
-		t.Errorf("socket mode %v (%v): must not be writable by others", fi.Mode(), err)
+	if fi, err := os.Stat(sock); err != nil || fi.Mode().Perm()&0o077 != 0 {
+		t.Errorf("socket mode %v (%v): must be accessible by owner only (0600)", fi.Mode(), err)
 	}
 }
 

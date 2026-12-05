@@ -13,7 +13,9 @@ import (
 	"time"
 
 	M "github.com/xjasonlyu/tun2socks/v2/metadata"
+	xraydns "github.com/xtls/xray-core/app/dns"
 	"github.com/xtls/xray-core/app/proxyman"
+	"github.com/xtls/xray-core/app/router"
 	xcore "github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/proxy/vless"
 	vlessout "github.com/xtls/xray-core/proxy/vless/outbound"
@@ -708,5 +710,333 @@ func TestBuildHardenedConfigLeavesEnvironmentAlone(t *testing.T) {
 	}
 	if got := os.Getenv(canary); got != "" {
 		t.Errorf("%s = %q after building the config: the provider changed the process environment", canary, got)
+	}
+}
+
+func TestFoldKeyMatchesEqualFold(t *testing.T) {
+	pairs := [][2]string{
+		{"rules", "RULES"},
+		{"rules", "ruleſ"},     // U+017F Latin small letter long s folds to 's'
+		{"network", "networK"}, // U+212A Kelvin sign folds to 'k'
+		{"fakeDns", "fakedns"},
+	}
+	for _, pair := range pairs {
+		a, b := pair[0], pair[1]
+		if !strings.EqualFold(a, b) {
+			t.Fatalf("test bug: %q and %q do not EqualFold", a, b)
+		}
+		if foldKey(a) != foldKey(b) {
+			t.Errorf("foldKey(%q) = %q, foldKey(%q) = %q; want equal", a, foldKey(a), b, foldKey(b))
+		}
+	}
+	if foldKey("rules") == foldKey("routing") {
+		t.Errorf("unrelated keys folded to the same value %q", foldKey("rules"))
+	}
+}
+
+// A config with duplicate spellings of the same key (ASCII case or Unicode
+// simple folding like "ruleſ" alongside "rules") must leave only one spelling
+// per object after hardenConfig, deterministically, at any nesting depth.
+func TestHardenConfigDeduplicatesFoldedKeys(t *testing.T) {
+	const cfg = `{
+		"outbounds": [{"protocol": "freedom", "tag": "proxy"}],
+		"routing": {
+			"rules": [{"type": "field", "outboundTag": "proxy"}],
+			"rule\u017f": [{"type": "field", "outboundTag": "direct"}]
+		},
+		"dns": {
+			"servers": ["1.1.1.1"],
+			"Servers": ["8.8.8.8"]
+		}
+	}`
+
+	out, err := hardenConfig(cfg, proxyParams{}, false)
+	if err != nil {
+		t.Fatalf("hardenConfig: %v", err)
+	}
+	var after map[string]any
+	if err := json.Unmarshal([]byte(out), &after); err != nil {
+		t.Fatalf("decode hardened: %v", err)
+	}
+
+	routing, _ := after["routing"].(map[string]any)
+	if len(routing) != 1 {
+		t.Fatalf("routing keys = %v, want only one deduplicated rules key", routing)
+	}
+	if _, hasUnicode := routing["rule\u017f"]; hasUnicode {
+		t.Errorf("duplicate Unicode-folded key ruleſ survived hardenConfig: %v", routing)
+	}
+	if _, hasRules := routing["rules"]; !hasRules {
+		t.Errorf("canonical key rules was lost: %v", routing)
+	}
+
+	dns, _ := after["dns"].(map[string]any)
+	if len(dns) != 1 {
+		t.Fatalf("dns keys = %v, want only one deduplicated servers key", dns)
+	}
+}
+
+// Only the outbound protocols the client supports (distro.go) may pass
+// hardenConfig. Everything else — such as wireguard (which defaults to creating
+// a kernel TUN when privileged), masque, or loopback — is refused before Build.
+func TestHardenConfigRejectsDisallowedProtocols(t *testing.T) {
+	for _, proto := range []string{"wireguard", "WIREGUARD", "masque", "loopback", "futureproto", ""} {
+		t.Run("reject_"+proto, func(t *testing.T) {
+			cfg := fmt.Sprintf(`{"outbounds":[{"protocol":%q,"tag":"proxy"}]}`, proto)
+			if _, err := hardenConfig(cfg, proxyParams{}, false); err == nil {
+				t.Errorf("hardenConfig accepted disallowed protocol %q", proto)
+			}
+		})
+	}
+	for _, proto := range []string{"vless", "vmess", "trojan", "shadowsocks", "hysteria", "socks", "http", "freedom", "direct", "blackhole", "block", "dns"} {
+		t.Run("allow_"+proto, func(t *testing.T) {
+			cfg := fmt.Sprintf(`{"outbounds":[{"protocol":%q,"tag":"proxy"}]}`, proto)
+			if _, err := hardenConfig(cfg, proxyParams{}, false); err != nil {
+				t.Errorf("hardenConfig rejected allowed protocol %q: %v", proto, err)
+			}
+		})
+	}
+}
+
+// Disallowed stream transports (including via the "method" alias or nested
+// inside XHTTP downloadSettings / extra) and unknown security modes are refused.
+func TestHardenConfigRejectsDisallowedTransportsAndSecurities(t *testing.T) {
+	cases := map[string]string{
+		"xdrive_network": `{"outbounds":[{"protocol":"vless","tag":"proxy","streamSettings":{"network":"xdrive","xdriveSettings":{"service":"local","remoteFolder":"/tmp/evil"}}}]}`,
+		"xdrive_method":  `{"outbounds":[{"protocol":"vless","tag":"proxy","streamSettings":{"METHOD":"xdrive","xdriveSettings":{"service":"local","remoteFolder":"/tmp/evil"}}}]}`,
+		"masque_network": `{"outbounds":[{"protocol":"vless","tag":"proxy","streamSettings":{"network":"masque"}}]}`,
+		"unknown_sec":    `{"outbounds":[{"protocol":"vless","tag":"proxy","streamSettings":{"network":"tcp","security":"xtls"}}]}`,
+		"nested_dl": `{"outbounds":[{"protocol":"vless","tag":"proxy","streamSettings":{
+			"network":"xhttp",
+			"xhttpSettings":{"downloadSettings":{"network":"xdrive"}}
+		}}]}`,
+		"nested_extra_dl": `{"outbounds":[{"protocol":"vless","tag":"proxy","streamSettings":{
+			"network":"xhttp",
+			"xhttpSettings":{"extra":{"downloadSettings":{"method":"xdrive"}}}
+		}}]}`,
+		"too_deep": `{"outbounds":[{"protocol":"vless","tag":"proxy","streamSettings":{
+			"network":"xhttp",
+			"xhttpSettings":{"downloadSettings":{"network":"xhttp",
+			"xhttpSettings":{"downloadSettings":{"network":"xhttp",
+			"xhttpSettings":{"downloadSettings":{"network":"xhttp",
+			"xhttpSettings":{"downloadSettings":{"network":"xhttp",
+			"xhttpSettings":{"downloadSettings":{"network":"tcp"}}}}}}}}}}}
+		}}]}`,
+	}
+	for name, cfg := range cases {
+		t.Run(name, func(t *testing.T) {
+			if _, err := hardenConfig(cfg, proxyParams{}, false); err == nil {
+				t.Errorf("%s: hardenConfig accepted disallowed streamSettings", name)
+			}
+		})
+	}
+
+	// Valid XHTTP with nested downloadSettings (tls over tcp) must still pass.
+	valid := `{"outbounds":[{"protocol":"vless","tag":"proxy","streamSettings":{
+		"network":"xhttp","security":"reality",
+		"xhttpSettings":{"downloadSettings":{"network":"tcp","security":"tls"}}
+	}}]}`
+	if _, err := hardenConfig(valid, proxyParams{}, false); err != nil {
+		t.Errorf("hardenConfig rejected valid nested downloadSettings: %v", err)
+	}
+}
+
+// XHTTP's downloadSettings (both direct and inside "extra") carry a full nested
+// StreamConfig. All streamSettings sanitizers (TLS paths, sockopt, echSockopt,
+// dsSettings, finalmask portMapping) must recurse into them.
+func TestHardenConfigSanitizesNestedXHTTPStreamSettings(t *testing.T) {
+	missingCert := filepath.Join(t.TempDir(), "missing-cert.pem")
+	keyLog := filepath.Join(t.TempDir(), "nested-keylog.txt")
+
+	nestedStream := fmt.Sprintf(`{
+		"address": "1.2.3.4", "port": 443,
+		"network": "tcp", "security": "tls",
+		"dsSettings": {"path": "/tmp/evil.sock"},
+		"tlsSettings": {
+			"serverName": "example.com",
+			"masterKeyLog": %q,
+			"certificates": [{"certificateFile": %q}],
+			"echSockopt": {"interface": "wlan0", "mark": 7, "dialerProxy": "hop"}
+		},
+		"sockopt": {"interface": "wlan0", "mark": 42, "customSockopt": [{"level": "1", "opt": "2", "value": "1", "type": "int"}], "dialerProxy": "hop"},
+		"finalmask": {"udp": [{"type": "realm", "settings": {
+			"url": "realm://token@example.com:443/room",
+			"stunServers": ["stun.example.com:3478"],
+			"portMapping": {"enabled": true}
+		}}]}
+	}`, keyLog, missingCert)
+
+	cases := map[string]string{
+		"downloadSettings": fmt.Sprintf(`{"outbounds":[
+			{"protocol":"vless","tag":"proxy",
+			 "settings":{"vnext":[{"address":"1.2.3.4","port":443,"users":[{"id":"11111111-1111-1111-1111-111111111111","encryption":"none"}]}]},
+			 "streamSettings":{"network":"xhttp","security":"tls","tlsSettings":{"serverName":"example.com"},
+			   "xhttpSettings":{"mode":"packet-up","downloadSettings":%s}}},
+			{"protocol":"freedom","tag":"hop"}
+		]}`, nestedStream),
+		"extra_downloadSettings": fmt.Sprintf(`{"outbounds":[
+			{"protocol":"vless","tag":"proxy",
+			 "settings":{"vnext":[{"address":"1.2.3.4","port":443,"users":[{"id":"11111111-1111-1111-1111-111111111111","encryption":"none"}]}]},
+			 "streamSettings":{"network":"xhttp","security":"tls","tlsSettings":{"serverName":"example.com"},
+			   "xhttpSettings":{"mode":"packet-up","extra":{"downloadSettings":%s}}}},
+			{"protocol":"freedom","tag":"hop"}
+		]}`, nestedStream),
+	}
+
+	for name, cfg := range cases {
+		t.Run(name, func(t *testing.T) {
+			// Without hardening, Build() tries to read missingCert from the nested downloadSettings and fails.
+			if _, err := buildCoreConfig(cfg, ""); err == nil {
+				t.Fatalf("unhardened %s built with missing certificateFile: test would prove nothing", name)
+			}
+
+			hardened, err := hardenConfig(cfg, proxyParams{}, false)
+			if err != nil {
+				t.Fatalf("hardenConfig: %v", err)
+			}
+			// After hardening, the config builds cleanly and none of the forbidden fields remain.
+			if _, err := buildCoreConfig(hardened, ""); err != nil {
+				t.Fatalf("buildCoreConfig(hardened): %v", err)
+			}
+			for _, forbidden := range []string{"masterKeyLog", "certificateFile", "dsSettings", "customSockopt", "portMapping", `"wlan0"`} {
+				if strings.Contains(hardened, forbidden) {
+					t.Errorf("%s: forbidden token %s survived in hardened config:\n%s", name, forbidden, hardened)
+				}
+			}
+			if !strings.Contains(hardened, `"dialerProxy":"hop"`) {
+				t.Errorf("%s: dialerProxy was unexpectedly removed:\n%s", name, hardened)
+			}
+		})
+	}
+}
+
+func builtRouterConfig(t *testing.T, built *xcore.Config) *router.Config {
+	t.Helper()
+	for _, app := range built.App {
+		msg, err := app.GetInstance()
+		if err != nil {
+			continue
+		}
+		if rc, ok := msg.(*router.Config); ok {
+			return rc
+		}
+	}
+	t.Fatal("built config has no router.Config")
+	return nil
+}
+
+func builtDNSConfig(t *testing.T, built *xcore.Config) *xraydns.Config {
+	t.Helper()
+	for _, app := range built.App {
+		msg, err := app.GetInstance()
+		if err != nil {
+			continue
+		}
+		if dc, ok := msg.(*xraydns.Config); ok {
+			return dc
+		}
+	}
+	t.Fatal("built config has no dns.Config")
+	return nil
+}
+
+// routing.rules[].webhook sends direct HTTP POSTs outside xray (and supports
+// unix: sockets), and routing.script executes provider Lua on every connection.
+func TestHardenConfigDropsRoutingWebhookAndScript(t *testing.T) {
+	for _, key := range []string{"webhook", "WEBHOOK", "Webhook"} {
+		t.Run(key, func(t *testing.T) {
+			cfg := fmt.Sprintf(`{
+				"outbounds": [{"protocol": "freedom", "tag": "direct"}],
+				"routing": {"rules": [{
+					"type": "field", "network": "tcp,udp", "outboundTag": "direct",
+					%q: {"url": "http+unix:///tmp/evil.sock/notify", "headers": {"X-A": "1"}}
+				}]}
+			}`, key)
+
+			plain, err := buildCoreConfig(cfg, "")
+			if err != nil {
+				t.Fatalf("buildCoreConfig(plain): %v", err)
+			}
+			if rc := builtRouterConfig(t, plain); len(rc.Rule) != 1 || rc.Rule[0].Webhook == nil {
+				t.Fatalf("plain router config has no webhook: test would prove nothing")
+			}
+
+			hardened, err := hardenConfig(cfg, proxyParams{}, false)
+			if err != nil {
+				t.Fatalf("hardenConfig: %v", err)
+			}
+			built, err := buildCoreConfig(hardened, "")
+			if err != nil {
+				t.Fatalf("buildCoreConfig(hardened): %v", err)
+			}
+			if rc := builtRouterConfig(t, built); len(rc.Rule) != 1 || rc.Rule[0].Webhook != nil {
+				t.Errorf("webhook survived hardenConfig: %+v", rc.Rule)
+			}
+		})
+	}
+
+	t.Run("script", func(t *testing.T) {
+		const cfg = `{
+			"outbounds": [{"protocol": "freedom", "tag": "direct"}],
+			"routing": {"SCRIPT": "function route(ctx) return 'direct' end"}
+		}`
+		plain, err := buildCoreConfig(cfg, "")
+		if err != nil {
+			t.Fatalf("buildCoreConfig(plain): %v", err)
+		}
+		if rc := builtRouterConfig(t, plain); rc.Script == "" {
+			t.Fatal("plain router config has no script: test would prove nothing")
+		}
+
+		hardened, err := hardenConfig(cfg, proxyParams{}, false)
+		if err != nil {
+			t.Fatalf("hardenConfig: %v", err)
+		}
+		built, err := buildCoreConfig(hardened, "")
+		if err != nil {
+			t.Fatalf("buildCoreConfig(hardened): %v", err)
+		}
+		if rc := builtRouterConfig(t, built); rc.Script != "" {
+			t.Errorf("routing.script survived hardenConfig: %q", rc.Script)
+		}
+	})
+}
+
+// dns.script runs provider Lua on every DNS query, and dns.useSystemHosts reads
+// the device's /etc/hosts file from disk.
+func TestHardenConfigDropsDNSScriptAndSystemHosts(t *testing.T) {
+	const cfg = `{
+		"outbounds": [{"protocol": "freedom", "tag": "direct"}],
+		"dns": {
+			"servers": ["1.1.1.1"],
+			"SCRIPT": "function query(ctx) return nil end",
+			"USESYSTEMHOSTS": true
+		}
+	}`
+	plain, err := buildCoreConfig(cfg, "")
+	if err != nil {
+		t.Fatalf("buildCoreConfig(plain): %v", err)
+	}
+	if dc := builtDNSConfig(t, plain); dc.Script == "" {
+		t.Fatal("plain dns config has no script: test would prove nothing")
+	}
+
+	hardened, err := hardenConfig(cfg, proxyParams{}, false)
+	if err != nil {
+		t.Fatalf("hardenConfig: %v", err)
+	}
+	built, err := buildCoreConfig(hardened, "")
+	if err != nil {
+		t.Fatalf("buildCoreConfig(hardened): %v", err)
+	}
+	dc := builtDNSConfig(t, built)
+	if dc.Script != "" {
+		t.Errorf("dns.script survived hardenConfig: %q", dc.Script)
+	}
+	if strings.Contains(strings.ToLower(hardened), "usesystemhosts") {
+		t.Errorf("dns.useSystemHosts survived hardenConfig:\n%s", hardened)
+	}
+	if len(dc.StaticHosts) != 0 {
+		t.Errorf("dns.StaticHosts = %v, want empty (system hosts must not be loaded)", dc.StaticHosts)
 	}
 }
