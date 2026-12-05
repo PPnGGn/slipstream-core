@@ -79,32 +79,30 @@ func controlEgress(network, address string, c syscall.RawConn) error {
 		}
 	}
 
-	wantV4 := !strings.HasSuffix(network, "6")
-	wantV6 := !strings.HasSuffix(network, "4")
-	var applied bool
-	var lastErr error
-	err := c.Control(func(fd uintptr) {
+	plan, err := planUnicast(network, address, v4, v6)
+	if err != nil {
+		return fmt.Errorf("%v: not letting the socket into the tunnel", err)
+	}
+	var setErr error
+	err = c.Control(func(fd uintptr) {
 		h := windows.Handle(fd)
-		if wantV4 && v4 != 0 {
-			if e := windows.SetsockoptInt(h, windows.IPPROTO_IP, ipUnicastIf, int(htonl(v4))); e == nil {
-				applied = true
-			} else {
-				lastErr = e
+		if plan.V4 != 0 {
+			if e := windows.SetsockoptInt(h, windows.IPPROTO_IP, ipUnicastIf, int(htonl(plan.V4))); e != nil {
+				setErr = fmt.Errorf("IP_UNICAST_IF: %w", e)
+				return
 			}
 		}
-		if wantV6 && v6 != 0 {
-			if e := windows.SetsockoptInt(h, windows.IPPROTO_IPV6, ipv6UnicastIf, int(v6)); e == nil {
-				applied = true
-			} else {
-				lastErr = e
+		if plan.V6 != 0 {
+			if e := windows.SetsockoptInt(h, windows.IPPROTO_IPV6, ipv6UnicastIf, int(plan.V6)); e != nil {
+				setErr = fmt.Errorf("IPV6_UNICAST_IF: %w", e)
 			}
 		}
 	})
 	if err != nil {
 		return err
 	}
-	if !applied {
-		return fmt.Errorf("a %s socket to %s cannot be tied to the physical adapter (%v): not letting it into the tunnel", network, address, lastErr)
+	if setErr != nil {
+		return fmt.Errorf("a %s socket to %s cannot be tied to the physical adapter (%v): not letting it into the tunnel", network, address, setErr)
 	}
 	return nil
 }

@@ -105,6 +105,53 @@ func TestControlEgressDualStackNeedsOnlyOneOption(t *testing.T) {
 	}
 }
 
+// The socket xray makes for its UDP traffic: a listener on the wildcard address
+// that then sends to the server. Go makes it IPv6 with the IPv4 half on, and
+// shows the controller the network "udp6", and the address of the server.
+func listenerSockopts(t *testing.T, serverAddr string) (v4, v6 int, controlErr error) {
+	t.Helper()
+	var lc net.ListenConfig
+	lc.Control = func(network, _ string, c syscall.RawConn) error {
+		controlErr = controlEgress(network, serverAddr, c)
+		_ = c.Control(func(fd uintptr) {
+			h := windows.Handle(fd)
+			v4, _ = windows.GetsockoptInt(h, windows.IPPROTO_IP, ipUnicastIf)
+			v6, _ = windows.GetsockoptInt(h, windows.IPPROTO_IPV6, ipv6UnicastIf)
+		})
+		return controlErr
+	}
+	p, err := lc.ListenPacket(context.Background(), "udp", "0.0.0.0:0")
+	if err == nil {
+		p.Close()
+	}
+	return v4, v6, controlErr
+}
+
+// The live finding behind planUnicast: the sockets xray opened for DNS did not
+// leave through the adapter, 16000 of them piled up in seconds, and the queries
+// got no answer. Both options of such a socket must name the adapter of the
+// IPv4 way out, whatever the IPv6 table says (here: another interface).
+func TestControlEgressTiesAWildcardUDPListenerToTheIPv4Adapter(t *testing.T) {
+	idx := realIfIndex(t)
+	withEgress(t, idx, 1) // the IPv6 answer is some other interface (1 exists on every PC: loopback)
+	v4, v6, err := listenerSockopts(t, "192.0.2.1:53")
+	if err != nil {
+		t.Fatalf("controlEgress: %v", err)
+	}
+	if uint32(v4) != idx || uint32(v6) != idx {
+		t.Errorf("IP_UNICAST_IF %d, IPV6_UNICAST_IF %d; both want %d (the IPv4 adapter)", v4, v6, idx)
+	}
+}
+
+// With no IPv6 way out the socket for an IPv4 server is still tied.
+func TestControlEgressTiesAWildcardUDPListenerWithoutAnIPv6Way(t *testing.T) {
+	idx := realIfIndex(t)
+	withEgress(t, idx, 0)
+	if _, _, err := listenerSockopts(t, "192.0.2.1:53"); err != nil {
+		t.Errorf("a listener for an IPv4 server was refused with an IPv4 adapter chosen: %v", err)
+	}
+}
+
 // A socket that cannot be tied must not be let out: it would go through the
 // tunnel to the server that the tunnel is made for. Better a failed connection.
 func TestControlEgressFailsClosed(t *testing.T) {
