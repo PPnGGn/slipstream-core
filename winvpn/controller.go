@@ -1,0 +1,342 @@
+package winvpn
+
+import (
+	"fmt"
+	"sync"
+	"time"
+)
+
+// subscriberBuffer is how many events a subscriber may be behind by before it
+// is cut off.
+const subscriberBuffer = 256
+
+// Controller owns the one session of the service. It does what the Android
+// service does around the core: keeps the state, tells everyone who listens
+// about it, counts the traffic once a second, and decides what a lost tunnel
+// means (hold the traffic with the kill switch, close without it).
+//
+// It talks to the core and to the TUN backend through interfaces, so all of
+// this is tested without Windows.
+type Controller struct {
+	engine       Engine
+	tun          Tun
+	assetDir     string
+	now          func() time.Time
+	trafficEvery time.Duration
+
+	// opMu serializes the operations that change the session (Start, Stop, the
+	// reaction to a lost tunnel): each takes seconds, and two must never run in
+	// between each other's steps.
+	opMu sync.Mutex
+
+	// mu guards the fields below. It is taken before subMu, never after.
+	mu          sync.Mutex
+	status      StatusInfo
+	active      bool // the engine or the backend is up and has to be stopped
+	killSwitch  bool
+	trafficStop chan struct{}
+	trafficWG   sync.WaitGroup
+
+	subMu sync.Mutex
+	subs  map[*Subscription]struct{}
+}
+
+// Option changes a Controller; the tests use them to move the clock.
+type Option func(*Controller)
+
+// WithClock sets the clock behind the time of a connection and of log lines.
+func WithClock(now func() time.Time) Option { return func(c *Controller) { c.now = now } }
+
+// WithTrafficInterval sets how often the traffic is reported, a second by default.
+func WithTrafficInterval(d time.Duration) Option { return func(c *Controller) { c.trafficEvery = d } }
+
+// NewController makes a controller for engine. tun may be nil where there is
+// no TUN backend; a start in TUN mode is then refused. assetDir is the folder
+// of the geo bases the core reads, the service's own.
+func NewController(engine Engine, tun Tun, assetDir string, opts ...Option) *Controller {
+	c := &Controller{
+		engine:       engine,
+		tun:          tun,
+		assetDir:     assetDir,
+		now:          time.Now,
+		trafficEvery: time.Second,
+		status:       StatusInfo{State: StateDisconnected},
+		subs:         map[*Subscription]struct{}{},
+	}
+	for _, opt := range opts {
+		opt(c)
+	}
+	return c
+}
+
+// Status returns the state of the session now.
+func (c *Controller) Status() StatusInfo {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.status
+}
+
+// setStatus replaces the state and tells the subscribers. Publishing under mu
+// keeps the events in the order the states came in.
+func (c *Controller) setStatus(s StatusInfo) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.status = s
+	c.publishEvent(Event{Name: EventStatus, Data: s})
+}
+
+// Start brings a session up and returns the address of the proxy in System
+// Proxy mode (empty for a tunnel). It blocks for as long as the core needs, so
+// the caller must not be a place that waits on it, a pipe handler is fine.
+//
+// A request that cannot work is refused before anything starts: ErrBadRequest
+// for what is wrong with it, ErrNotSupported for a mode this service does not
+// have, ErrBusy while a session is up or on its way (or held by the kill switch,
+// which only a Stop ends). A start that fails leaves nothing running and the
+// state "error", from which the next Start is allowed.
+func (c *Controller) Start(p StartParams) (string, error) {
+	if p.ConfigJSON == "" {
+		return "", fmt.Errorf("%w: the config is empty", ErrBadRequest)
+	}
+	if p.Mode != ModeSystemProxy && p.Mode != ModeTun {
+		return "", fmt.Errorf("%w: unknown mode %q", ErrBadRequest, p.Mode)
+	}
+	if p.Mode == ModeTun && c.tun == nil {
+		return "", fmt.Errorf("%w: the tun mode is not available in this service", ErrNotSupported)
+	}
+
+	c.opMu.Lock()
+	defer c.opMu.Unlock()
+
+	c.mu.Lock()
+	switch c.status.State {
+	case StateConnecting, StateConnected, StateDisconnecting, StateBlocked:
+		c.mu.Unlock()
+		return "", ErrBusy
+	}
+	c.mu.Unlock()
+
+	c.setStatus(StatusInfo{State: StateConnecting, Mode: p.Mode})
+
+	var addr string
+	var err error
+	if p.Mode == ModeTun {
+		err = c.tun.Start(p.ConfigJSON, c.assetDir, TunOptions{KillSwitch: p.KillSwitch, IPv6: p.IPv6, LanBypass: p.LanBypass})
+	} else {
+		addr, err = c.engine.StartProxy(p.ConfigJSON, c.assetDir)
+	}
+	if err != nil {
+		c.setStatus(StatusInfo{State: StateError, Mode: p.Mode, Error: err.Error()})
+		return "", err
+	}
+
+	c.mu.Lock()
+	c.active = true
+	c.killSwitch = p.KillSwitch && p.Mode == ModeTun
+	c.mu.Unlock()
+	c.setStatus(StatusInfo{State: StateConnected, Mode: p.Mode, ListenAddr: addr, ConnectedAtEpochMs: c.now().UnixMilli()})
+	c.startTraffic()
+	return addr, nil
+}
+
+// Stop ends the session, whatever state it is in. It is safe to call at any
+// time and any number of times. A session that cannot be stopped cleanly ends
+// in the state "error" and the error comes back.
+func (c *Controller) Stop() error {
+	c.opMu.Lock()
+	defer c.opMu.Unlock()
+	return c.stopLocked("")
+}
+
+// stopLocked is Stop with opMu held. lossReason, if not empty, is why the
+// session ends (a lost tunnel): the state it ends in is "error" with it, so the
+// app can tell the user, instead of "disconnected".
+func (c *Controller) stopLocked(lossReason string) error {
+	c.mu.Lock()
+	active, mode := c.active, c.status.Mode
+	state := c.status.State
+	c.active = false
+	c.mu.Unlock()
+
+	if !active {
+		if state != StateDisconnected {
+			c.setStatus(StatusInfo{State: StateDisconnected})
+		}
+		return nil
+	}
+
+	c.setStatus(StatusInfo{State: StateDisconnecting, Mode: mode})
+	c.stopTraffic()
+
+	var err error
+	if mode == ModeTun {
+		err = c.tun.Stop()
+	} else {
+		err = c.engine.Stop()
+	}
+	switch {
+	case err != nil:
+		c.setStatus(StatusInfo{State: StateError, Mode: mode, Error: err.Error()})
+	case lossReason != "":
+		c.setStatus(StatusInfo{State: StateError, Mode: mode, Error: lossReason})
+	default:
+		c.setStatus(StatusInfo{State: StateDisconnected})
+	}
+	return err
+}
+
+// Close stops the session and cuts off every subscriber. For the end of the
+// service.
+func (c *Controller) Close() error {
+	err := c.Stop()
+	c.subMu.Lock()
+	for s := range c.subs {
+		c.dropLocked(s)
+	}
+	c.subMu.Unlock()
+	return err
+}
+
+// OnTunnelLost is told by the core that the device the packets come from died
+// under a running session (core.TunnelHandler). It does nothing when no session
+// is connected. With the kill switch the session stays up with its routes and
+// rules, so the traffic stays blocked: the state is "blocked" until the app
+// stops it or reconnects. Without it the session is closed and ends in "error"
+// with the reason.
+func (c *Controller) OnTunnelLost(reason string) {
+	c.opMu.Lock()
+	defer c.opMu.Unlock()
+
+	c.mu.Lock()
+	live := c.active && c.status.State == StateConnected
+	hold := c.killSwitch
+	mode := c.status.Mode
+	c.mu.Unlock()
+	if !live {
+		return
+	}
+
+	c.publishEvent(Event{Name: EventTunnelLost, Data: TunnelLostInfo{Reason: reason}})
+	if hold {
+		c.stopTraffic()
+		c.setStatus(StatusInfo{State: StateBlocked, Mode: mode, Error: reason})
+		return
+	}
+	_ = c.stopLocked(reason)
+}
+
+// OnLog forwards a log line of the core to the subscribers (core.LogHandler).
+func (c *Controller) OnLog(level, message, source string) {
+	c.publishEvent(Event{Name: EventLog, Data: LogInfo{
+		Level: level, Message: message, Source: source, TimestampMs: c.now().UnixMilli(),
+	}})
+}
+
+// Traffic returns the counters of the session now.
+func (c *Controller) Traffic() TrafficInfo {
+	up, down := c.engine.QueryTraffic()
+	return TrafficInfo{UplinkBytes: up, DownlinkBytes: down, MemoryBytes: c.engine.MemoryBytes()}
+}
+
+// MemoryBytes is the memory the core holds from the system now.
+func (c *Controller) MemoryBytes() int64 { return c.engine.MemoryBytes() }
+
+// Versions returns the version of xray inside and the commit of the core.
+func (c *Controller) Versions() (xray, commit string) {
+	return c.engine.XrayVersion(), c.engine.BuildCommit()
+}
+
+// MeasureDelay is the "real delay" of one server, measured beside the running
+// session without touching it (core.MeasureDelay). The folder of the geo bases
+// is the service's own.
+func (c *Controller) MeasureDelay(configJson, url string, timeoutMs int) (int64, error) {
+	return c.engine.MeasureDelay(configJson, c.assetDir, url, timeoutMs)
+}
+
+// startTraffic reports the traffic every interval until stopTraffic.
+func (c *Controller) startTraffic() {
+	stop := make(chan struct{})
+	c.mu.Lock()
+	c.trafficStop = stop
+	c.mu.Unlock()
+	c.trafficWG.Add(1)
+	go func() {
+		defer c.trafficWG.Done()
+		ticker := time.NewTicker(c.trafficEvery)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-ticker.C:
+				c.publishEvent(Event{Name: EventTraffic, Data: c.Traffic()})
+			}
+		}
+	}()
+}
+
+// stopTraffic ends the reports and waits until the last one is out.
+func (c *Controller) stopTraffic() {
+	c.mu.Lock()
+	stop := c.trafficStop
+	c.trafficStop = nil
+	c.mu.Unlock()
+	if stop != nil {
+		close(stop)
+	}
+	c.trafficWG.Wait()
+}
+
+// --- subscribers -------------------------------------------------------------
+
+// Subscription is a stream of events. Read C until it is closed; it is closed
+// by Close, by the end of the service, or when the reader fell too far behind:
+// a client that does not read must not hold the service up. A client whose
+// stream ended asks for the status again and subscribes anew.
+type Subscription struct {
+	C  <-chan Event
+	ch chan Event
+	c  *Controller
+	// closed is guarded by the controller's subMu.
+	closed bool
+}
+
+// Subscribe starts a stream of the events from now on.
+func (c *Controller) Subscribe() *Subscription {
+	ch := make(chan Event, subscriberBuffer)
+	s := &Subscription{C: ch, ch: ch, c: c}
+	c.subMu.Lock()
+	c.subs[s] = struct{}{}
+	c.subMu.Unlock()
+	return s
+}
+
+// Close ends the stream. Safe to call more than once.
+func (s *Subscription) Close() {
+	s.c.subMu.Lock()
+	defer s.c.subMu.Unlock()
+	s.c.dropLocked(s)
+}
+
+func (c *Controller) dropLocked(s *Subscription) {
+	if s.closed {
+		return
+	}
+	s.closed = true
+	delete(c.subs, s)
+	close(s.ch)
+}
+
+// publishEvent sends an event to every subscriber. A subscriber whose buffer is
+// full is dropped instead of waited for.
+func (c *Controller) publishEvent(ev Event) {
+	c.subMu.Lock()
+	defer c.subMu.Unlock()
+	for s := range c.subs {
+		select {
+		case s.ch <- ev:
+		default:
+			c.dropLocked(s)
+		}
+	}
+}

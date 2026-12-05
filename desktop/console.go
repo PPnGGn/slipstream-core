@@ -16,6 +16,19 @@ commands:
                   -mode    sysproxy (default) or tun
                   -config  path of the xray config (JSON), required
                   -assets  folder of geosite.dat and geoip.dat, if the config needs them
+
+Windows only:
+  serve         run the service in this window until Ctrl+C, as an ordinary user,
+                to try it out without installing it
+                  -pipe    name of the pipe (default SlipstreamCore)
+                  -data    folder for the service's files (default %ProgramData%\Slipstream)
+  ctl           send one request to a running service and print the answer
+                  ctl [-pipe name] [-timeout 5s] <method> [params-json | @file]
+                  methods: status start stop query_traffic query_memory measure_delay import_geo subscribe
+  install       register the service (as administrator); the program must be under Program Files
+                  -dev     allow any folder, on your own PC
+  uninstall     stop and remove the service (as administrator)
+  run-service   what the service manager starts; not for people
 `
 
 // run is the whole program: main only hands it the real streams and a channel
@@ -33,6 +46,9 @@ func run(args []string, stdout, stderr io.Writer, stop <-chan struct{}) int {
 		fmt.Fprint(stdout, usageText)
 		return 0
 	default:
+		if code, handled := platformCommand(args, stdout, stderr, stop); handled {
+			return code
+		}
 		fmt.Fprintf(stderr, "unknown command %q\n\n%s", args[0], usageText)
 		return 2
 	}
