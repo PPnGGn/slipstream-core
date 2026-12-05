@@ -28,8 +28,12 @@ func (h serviceHandler) Execute(_ []string, requests <-chan svc.ChangeRequest, s
 	status <- svc.Status{State: svc.StartPending}
 	app, err := Start(h.opts)
 	if err != nil {
-		// No log yet: leave the reason where an administrator will look.
-		_ = os.WriteFile(filepath.Join(h.opts.Paths.Root, "start-error.txt"), []byte(err.Error()+"\r\n"), 0o600)
+		// No log yet: leave the reason where an administrator will look. Not
+		// into a folder that is someone else's: as SYSTEM we do not write
+		// where another account can point us.
+		if self, accountErr := currentAccount(); accountErr == nil && whyUntrusted(h.opts.Paths.Root, self) == "" {
+			_ = os.WriteFile(filepath.Join(h.opts.Paths.Root, "start-error.txt"), []byte(err.Error()+"\r\n"), 0o600)
+		}
 		return false, 1
 	}
 	status <- svc.Status{State: svc.Running, Accepts: svc.AcceptStop | svc.AcceptShutdown}

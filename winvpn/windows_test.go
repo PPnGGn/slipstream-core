@@ -4,13 +4,16 @@ package winvpn
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
@@ -71,6 +74,40 @@ func TestPipeHasTheIntendedAccessRules(t *testing.T) {
 			t.Errorf("rules %q let in more than intended (%s)", rules, wrong)
 		}
 	}
+}
+
+// The pipe of the installed service belongs to SYSTEM, and the app is an ordinary
+// user at the PC: it gets exactly the rights of the rule for IU. The other tests
+// here would not notice a client that asks for more than that, because the owner
+// of a pipe made by a test is the user who runs it, who gets everything. One
+// instance with pipeSDDL alone is what the pipe of the installed service looks
+// like to that user. (Not a listener: it needs the right to make instances, which
+// the rules withhold from the very account that runs this test.) As an
+// administrator, which CI is, the test cannot fail.
+func TestDialPipeAsksNoMoreThanAnOrdinaryUserIsGiven(t *testing.T) {
+	name := uniquePipe()
+	sd, err := windows.SecurityDescriptorFromString(pipeSDDL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sa := &windows.SecurityAttributes{SecurityDescriptor: sd}
+	sa.Length = uint32(unsafe.Sizeof(*sa))
+	path, err := windows.UTF16PtrFromString(PipePath(name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	instance, err := windows.CreateNamedPipe(path, windows.PIPE_ACCESS_DUPLEX|windows.FILE_FLAG_OVERLAPPED,
+		windows.PIPE_TYPE_BYTE, 1, 4096, 4096, 0, sa)
+	if err != nil {
+		t.Fatalf("create the pipe: %v", err)
+	}
+	defer windows.CloseHandle(instance)
+
+	client, err := DialPipe(name, 3*time.Second)
+	if err != nil {
+		t.Fatalf("an ordinary user cannot open the pipe of the service: %v", err)
+	}
+	client.Close()
 }
 
 func TestPipeRefusesASecondServerWithTheSameName(t *testing.T) {
@@ -223,6 +260,129 @@ func TestEnsureDirsMakesTheFolders(t *testing.T) {
 		if info, err := os.Stat(d); err != nil || !info.IsDir() {
 			t.Errorf("%s: %v", d, err)
 		}
+	}
+}
+
+// giveBack returns hardened folders to the test, so that it can use and delete
+// them. It works because the test owns them, which is the very reason the
+// service must not take over folders that someone else owns.
+func giveBack(p Paths) {
+	for _, d := range []string{p.Logs, p.Assets, p.Root} {
+		_ = applyDACL(d, "D:PAI(A;OICI;FA;;;WD)")
+	}
+}
+
+// foreignOwner makes ownerOf answer "someone else" for one path, as it would for
+// a file another user planted: a test cannot give a file to another account.
+func foreignOwner(t *testing.T, path string) {
+	t.Helper()
+	real := ownerOf
+	t.Cleanup(func() { ownerOf = real })
+	stranger, err := windows.CreateWellKnownSid(windows.WinWorldSid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ownerOf = func(p string) (*windows.SID, error) {
+		if p == path {
+			return stranger, nil
+		}
+		return real(p)
+	}
+}
+
+func setAside(t *testing.T, root string) []string {
+	t.Helper()
+	found, err := filepath.Glob(root + ".untrusted-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return found
+}
+
+// Any user may make folders in ProgramData. One who gets there before the service
+// is installed stays the owner of what they made, and an owner can always give
+// themselves the rights back: the service would read files as SYSTEM from a
+// folder they steer. So a tree with anything of a stranger in it is put aside and
+// a new one is made.
+func TestEnsureDirsPutsAsideATreeSomeoneElseHadAHandIn(t *testing.T) {
+	p := pathsUnder(filepath.Join(t.TempDir(), "Slipstream"))
+	if err := os.MkdirAll(p.Assets, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, p.Assets, "geosite.dat", "planted")
+	planted := filepath.Join(p.Assets, "geosite.dat")
+	foreignOwner(t, planted)
+	t.Cleanup(func() { giveBack(p) })
+
+	if err := EnsureDirs(p, true); err != nil {
+		t.Fatalf("EnsureDirs: %v", err)
+	}
+	if _, err := os.Lstat(planted); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the planted file is still where the service reads from (%v)", err)
+	}
+	aside := setAside(t, p.Root)
+	if len(aside) != 1 {
+		t.Fatalf("folders put aside: %v, want one", aside)
+	}
+	if got, err := os.ReadFile(filepath.Join(aside[0], "assets", "geosite.dat")); string(got) != "planted" {
+		t.Errorf("what was there is not kept in %s: %q, %v", aside[0], got, err)
+	}
+}
+
+// A junction in the place of the folder (any user can make one) would turn the
+// access rules and the files of the service onto another folder of the PC.
+func TestEnsureDirsDoesNotFollowAJunction(t *testing.T) {
+	base := t.TempDir()
+	target := filepath.Join(base, "elsewhere")
+	if err := os.Mkdir(target, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	p := pathsUnder(filepath.Join(base, "Slipstream"))
+	if out, err := exec.Command("cmd", "/c", "mklink", "/J", p.Root, target).CombinedOutput(); err != nil {
+		t.Skipf("cannot make a junction: %v %s", err, out)
+	}
+	t.Cleanup(func() { giveBack(p); _ = applyDACL(target, "D:PAI(A;OICI;FA;;;WD)") })
+	before, err := windows.GetNamedSecurityInfo(target, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := EnsureDirs(p, true); err != nil {
+		t.Fatalf("EnsureDirs: %v", err)
+	}
+	after, err := windows.GetNamedSecurityInfo(target, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if before.String() != after.String() {
+		t.Errorf("the rules of the folder the junction led to changed: %s -> %s", before, after)
+	}
+	if entries, _ := os.ReadDir(target); len(entries) != 0 {
+		t.Errorf("folders of the service were made behind the junction: %v", entries)
+	}
+	if info, err := os.Lstat(p.Root); err != nil || !info.IsDir() {
+		t.Errorf("%s is not a folder of its own: %v, %v", p.Root, info, err)
+	}
+}
+
+// The folders of the service itself stay, with what is in them, start after start.
+func TestEnsureDirsKeepsItsOwnTree(t *testing.T) {
+	p := pathsUnder(filepath.Join(t.TempDir(), "Slipstream"))
+	t.Cleanup(func() { giveBack(p) })
+	if err := EnsureDirs(p, true); err != nil {
+		t.Fatalf("first: %v", err)
+	}
+	giveBack(p)
+	writeFile(t, p.Assets, "geoip.dat", "mine")
+	if err := EnsureDirs(p, true); err != nil {
+		t.Fatalf("second: %v", err)
+	}
+	giveBack(p)
+	if got, err := os.ReadFile(filepath.Join(p.Assets, "geoip.dat")); string(got) != "mine" {
+		t.Errorf("geoip.dat = %q, %v", got, err)
+	}
+	if aside := setAside(t, p.Root); len(aside) != 0 {
+		t.Errorf("the service put its own folder aside: %v", aside)
 	}
 }
 
