@@ -22,3 +22,19 @@ jobs:
           go-version-file: go.mod
       # gofmt, vet, tests under the race detector, govulncheck, staticcheck.
       - run: make check
+
+  # The Windows service: its Windows-only files and their tests (the pipe, the
+  # service, the adapter and firewall code up to the point that needs a real
+  # machine). The runner is an administrator, so the tests that would make a real
+  # adapter or real firewall rules skip themselves (skipIfElevated).
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go vet ./...
+      - run: go test -race ./core/ ./android/ ./desktop/ ./winvpn/
+      # The exe builds as it will be shipped.
+      - run: go build -ldflags="-checklinkname=0 -s -w" -trimpath -o bin/slipstream-service.exe ./desktop

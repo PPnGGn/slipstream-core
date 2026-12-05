@@ -40,7 +40,17 @@ ANDROID_TARGETS := android
 # once per version of Go; it is not in git (.toolchain/).
 IOS_GOROOT := $(CURDIR)/.toolchain/ios-go
 
-.PHONY: bind bind-android bind-ios ios-toolchain build vet tidy check check-fmt test vuln lint check-xray-pin
+.PHONY: bind bind-android bind-ios ios-toolchain build build-windows vet vet-windows tidy check check-fmt test vuln lint check-xray-pin
+
+# The service of the Windows client: one exe, built from ./desktop. It works from
+# any system (CGO_ENABLED=0, nothing of Windows is linked in). wintun.dll is not
+# built here: the installer puts the signed one from wintun.net next to the exe.
+# LDFLAGS is the same as for the phones: -checklinkname=0 for the NAT-traversal
+# package of xray, -s -w and -trimpath for size and for the paths of this machine.
+WINDOWS_OUT := bin/slipstream-service.exe
+
+build-windows:
+	GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -ldflags="$(LDFLAGS)" -trimpath -o $(WINDOWS_OUT) ./desktop
 
 # `make check` is what CI runs: formatting, vet, the tests under the race
 # detector, known vulnerabilities reachable from our code, and staticcheck. The
@@ -49,7 +59,7 @@ IOS_GOROOT := $(CURDIR)/.toolchain/ios-go
 GOVULNCHECK := golang.org/x/vuln/cmd/govulncheck@v1.9.0
 STATICCHECK := honnef.co/go/tools/cmd/staticcheck@v0.8.2
 
-check: check-fmt vet test vuln lint
+check: check-fmt vet vet-windows test vuln lint
 
 # Not the copy of the Go toolchain in .toolchain/: it is Go's own source, and the
 # directories that start with a dot are left out of ./... by the go tool already.
@@ -96,6 +106,12 @@ build:
 
 vet:
 	go vet ./...
+
+# The files of the Windows service that carry //go:build windows are not seen by
+# `go vet` on Linux. This looks at them anyway, so that a change that breaks
+# them is caught here, before the Windows job (which also runs their tests).
+vet-windows:
+	GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go vet ./winvpn/ ./desktop/ ./core/
 
 tidy:
 	go mod tidy
