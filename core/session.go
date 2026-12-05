@@ -4,13 +4,16 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
+	"strconv"
 	"sync"
 	"time"
 )
 
 // A session is one run of the VPN: xray, the tunnel stack on top of it and the
-// helpers that go with them. StartFd and StartIO bring one up, Stop takes it
-// down; the platform packages call nothing else.
+// helpers that go with them. StartFd and StartIO bring one up with a tunnel,
+// StartProxy one without (desktop System Proxy), Stop takes any of them down;
+// the platform packages call nothing else.
 //
 // The parts are started and stopped one after the other, and several
 // goroutines may call in (the app's main thread and a system callback, the
@@ -56,6 +59,49 @@ func StartIO(configJson string, rw io.ReadWriter, assetDir string) error {
 	})
 }
 
+// proxyPortAttempts is how many ports StartProxy tries before it gives up.
+const proxyPortAttempts = 3
+
+// pickProxyPort asks the system for a free port on loopback. A variable only so
+// that tests can hand out ports of their own.
+var pickProxyPort = func() (int, error) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return 0, fmt.Errorf("pick a proxy port: %w", err)
+	}
+	defer l.Close()
+	return l.Addr().(*net.TCPAddr).Port, nil
+}
+
+// StartProxy starts a session with no tunnel (Windows, System Proxy): xray with
+// one inbound on a free port of 127.0.0.1 that speaks HTTP and SOCKS5 on the
+// same port. The programs of the system are pointed at it by the system's proxy
+// setting. It returns the address, "127.0.0.1:port". A failed start leaves
+// nothing running.
+//
+// Nothing protects this port: the system proxy has no password, so every program
+// on the PC can use it, and the port is drawn anew for every session.
+//
+// The port is found by opening one and closing it, so another program may have
+// taken it by the time xray binds it. Only that failure is tried again, with
+// another port; a config that cannot work fails at once.
+func StartProxy(configJson, assetDir string) (listenAddr string, err error) {
+	for range proxyPortAttempts {
+		port, perr := pickProxyPort()
+		if perr != nil {
+			return "", perr
+		}
+		err = startSessionWith(configJson, assetDir, proxyParams{mixedPort: port}, 0, func() error { return nil })
+		if err == nil {
+			return net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), nil
+		}
+		if !errors.Is(err, errXrayStart) {
+			return "", err
+		}
+	}
+	return "", err
+}
+
 // Stop ends the session, if one runs. It is safe to call at any time and any
 // number of times, and it stops every part even if one of them fails; the
 // first error comes back.
@@ -70,7 +116,17 @@ func Stop() (err error) {
 // startSession brings the parts up in order. udpDefault is the idle time of a
 // UDP session on this platform, 0 for the general default; it is in place when
 // the tunnel starts and is dropped again by stopParts.
-func startSession(configJson, assetDir, httpSocket string, udpDefault time.Duration, startTun func() error) (err error) {
+func startSession(configJson, assetDir, httpSocket string, udpDefault time.Duration, startTun func() error) error {
+	params, err := newProxyParams(httpSocket)
+	if err != nil {
+		return err
+	}
+	return startSessionWith(configJson, assetDir, params, udpDefault, startTun)
+}
+
+// startSessionWith is startSession with the parameters of the session already
+// made, for a start that lets something else listen than the HTTP socket.
+func startSessionWith(configJson, assetDir string, params proxyParams, udpDefault time.Duration, startTun func() error) (err error) {
 	sessionMu.Lock()
 	defer sessionMu.Unlock()
 
@@ -89,7 +145,7 @@ func startSession(configJson, assetDir, httpSocket string, udpDefault time.Durat
 		sessionRunning = err == nil
 	}()
 
-	if err = startXray(configJson, assetDir, httpSocket); err != nil {
+	if err = startXrayWith(configJson, assetDir, params); err != nil {
 		return err
 	}
 	xrayUp = true

@@ -27,14 +27,17 @@ func randHex(n int) (string, error) {
 	return hex.EncodeToString(buf), nil
 }
 
-// proxyParams is what the app needs to send its own requests through the
-// tunnel: an HTTP proxy on a Unix socket, with a password for the session.
-// The socket is optional (the iOS extension has none); without it xray has no
-// inbound at all and nothing listens.
+// proxyParams is what a session lets listen. The app sends its own requests
+// through the tunnel over an HTTP proxy on a Unix socket, with a password for
+// the session; the socket is optional (the iOS extension has none). The
+// desktop's System Proxy mode has no tunnel and listens on a loopback port
+// instead (mixedPort). Without either xray has no inbound at all and nothing
+// listens.
 type proxyParams struct {
 	httpSocket string
 	user       string
 	pass       string
+	mixedPort  int // System Proxy: HTTP and SOCKS5 on 127.0.0.1:mixedPort, 0 for none
 }
 
 // newProxyParams makes the parameters of a session. A socket path brings fresh
@@ -68,21 +71,48 @@ const bridgeUserLevel = 8
 //
 // The tag stays "http": provider routing rules may refer to it via inboundTag.
 //
+// The one exception is System Proxy on the desktop (mixedPort): there the
+// system's programs are the clients, and the only way to reach xray is a port.
+// It is a mixed inbound (HTTP and SOCKS5 on the same port) on loopback with no
+// password, because the system proxy setting of Windows cannot carry one. It
+// has the tag "socks" of the bridge, so the rules written for the tunnel (the
+// provider's, the DNS hijack) apply to it as well.
+//
 // The result uses map[string]any / []any, the same shapes json.Unmarshal
 // produces, so it can be dropped straight into a decoded config.
 func localInbounds(p proxyParams) []any {
-	if p.httpSocket == "" {
-		return []any{}
+	inbounds := []any{}
+	if p.mixedPort > 0 {
+		inbounds = append(inbounds, map[string]any{
+			"tag":      bridgeInboundTag,
+			"listen":   "127.0.0.1",
+			"port":     p.mixedPort,
+			"protocol": "mixed",
+			"settings": map[string]any{
+				"auth":      "noauth",
+				"udp":       true,
+				"userLevel": bridgeUserLevel,
+			},
+			// Names for the routing only: the connection goes where the client asked.
+			"sniffing": map[string]any{
+				"enabled":      true,
+				"destOverride": []any{"http", "tls"},
+				"routeOnly":    true,
+			},
+		})
 	}
-	return []any{map[string]any{
-		"tag":      "http",
-		"listen":   p.httpSocket,
-		"protocol": "http",
-		"settings": map[string]any{
-			"accounts":  []any{map[string]any{"user": p.user, "pass": p.pass}},
-			"userLevel": bridgeUserLevel,
-		},
-	}}
+	if p.httpSocket != "" {
+		inbounds = append(inbounds, map[string]any{
+			"tag":      "http",
+			"listen":   p.httpSocket,
+			"protocol": "http",
+			"settings": map[string]any{
+				"accounts":  []any{map[string]any{"user": p.user, "pass": p.pass}},
+				"userLevel": bridgeUserLevel,
+			},
+		})
+	}
+	return inbounds
 }
 
 // hardenConfig returns a copy of configJson in which every inbound is replaced

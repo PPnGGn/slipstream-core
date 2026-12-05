@@ -2,6 +2,7 @@ package core
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"sync"
@@ -45,6 +46,23 @@ var buildXrayConfig = buildCoreConfig
 // app's own requests (see ActiveHTTPProxy); with "" xray has no inbound and
 // nothing listens at all.
 func startXray(configJson string, assetDir string, httpSocket string) error {
+	// Fresh credentials for every session; the config's own inbounds are
+	// replaced, so nothing listens but what we ask for.
+	params, err := newProxyParams(httpSocket)
+	if err != nil {
+		return err
+	}
+	return startXrayWith(configJson, assetDir, params)
+}
+
+// errXrayStart is the error of an xray that was built but would not start: a
+// port that was taken in the meantime, say. It tells the one failure worth a
+// second try (see StartProxy) from a config that can never work.
+var errXrayStart = errors.New("failed to start xray")
+
+// startXrayWith is startXray with the parameters of the session already made:
+// what listens (params) is the caller's decision.
+func startXrayWith(configJson string, assetDir string, params proxyParams) error {
 	mu.Lock()
 	running := xrayInst != nil
 	mu.Unlock()
@@ -52,19 +70,13 @@ func startXray(configJson string, assetDir string, httpSocket string) error {
 		return fmt.Errorf("xray is already running")
 	}
 
-	// Fresh credentials for every session; the config's own inbounds are
-	// replaced, so nothing listens but what we ask for.
-	params, err := newProxyParams(httpSocket)
-	if err != nil {
-		return err
-	}
 	hardened, err := hardenConfig(configJson, params, verboseLogs.Load())
 	if err != nil {
 		return err
 	}
-	if httpSocket != "" {
+	if params.httpSocket != "" {
 		// A socket file left by a process that was killed would make the bind fail.
-		removeSocketFile(httpSocket)
+		removeSocketFile(params.httpSocket)
 	}
 
 	coreConfig, err := buildXrayConfig(hardened, assetDir)
@@ -81,7 +93,7 @@ func startXray(configJson string, assetDir string, httpSocket string) error {
 		// Start stops at the first failing feature and leaves the earlier ones
 		// running.
 		_ = inst.Close()
-		return fmt.Errorf("failed to start xray: %w", err)
+		return fmt.Errorf("%w: %w", errXrayStart, err)
 	}
 
 	InstallLogForwarding()

@@ -114,6 +114,76 @@ func TestLocalInbounds(t *testing.T) {
 	}
 }
 
+// System Proxy (Windows) is the one mode with a port: a mixed inbound (HTTP and
+// SOCKS5 on the same port) on loopback. It carries the tag "socks" of the
+// tunnel's bridge, so the routing rules written for the tunnel (provider rules,
+// the DNS hijack) apply to it too.
+func TestLocalInboundsMixedProxy(t *testing.T) {
+	raw, err := json.Marshal(localInbounds(proxyParams{mixedPort: 10809}))
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	var got []map[string]any
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("got %d inbounds, want 1", len(got))
+	}
+	in := got[0]
+	if in["tag"] != bridgeInboundTag || in["protocol"] != "mixed" || in["listen"] != "127.0.0.1" || in["port"] != float64(10809) {
+		t.Errorf("inbound = %v, want the mixed one on 127.0.0.1:10809 tagged %q", in, bridgeInboundTag)
+	}
+	settings := in["settings"].(map[string]any)
+	if settings["auth"] != "noauth" || settings["udp"] != true || settings["userLevel"] != float64(bridgeUserLevel) {
+		t.Errorf("settings = %v, want noauth, udp on and the bridge's user level", settings)
+	}
+	// Sniffing is for routing only: the connection still goes where the client asked.
+	sniffing := in["sniffing"].(map[string]any)
+	if sniffing["enabled"] != true || sniffing["routeOnly"] != true {
+		t.Errorf("sniffing = %v, want enabled and routeOnly", sniffing)
+	}
+	if !reflect.DeepEqual(sniffing["destOverride"], []any{"http", "tls"}) {
+		t.Errorf("destOverride = %v, want http and tls", sniffing["destOverride"])
+	}
+}
+
+// The mixed inbound and the HTTP socket of the app are independent: asking for
+// both gives both, and no port without the first.
+func TestLocalInboundsMixedProxyBesideTheHTTPSocket(t *testing.T) {
+	both := localInbounds(proxyParams{mixedPort: 10809, httpSocket: "/x/h.sock", user: "u", pass: "p"})
+	tags := map[string]bool{}
+	for _, in := range both {
+		tags[in.(map[string]any)["tag"].(string)] = true
+	}
+	if len(both) != 2 || !tags["socks"] || !tags["http"] {
+		t.Errorf("inbounds = %v, want one tagged socks and one tagged http", both)
+	}
+	if got := localInbounds(proxyParams{httpSocket: "/x/h.sock", user: "u", pass: "p"}); len(got) != 1 {
+		t.Errorf("without a port there must be no mixed inbound: %v", got)
+	}
+}
+
+// The hardened config with the mixed inbound is one xray accepts, and the
+// provider's own inbound (open on 0.0.0.0 in the sample) is still gone.
+func TestHardenConfigWithMixedPort(t *testing.T) {
+	out, err := hardenConfig(hardenSample, proxyParams{mixedPort: 10809}, false)
+	if err != nil {
+		t.Fatalf("hardenConfig: %v", err)
+	}
+	var after map[string]any
+	if err := json.Unmarshal([]byte(out), &after); err != nil {
+		t.Fatalf("decode result: %v", err)
+	}
+	inbounds, _ := after["inbounds"].([]any)
+	if len(inbounds) != 1 || inbounds[0].(map[string]any)["listen"] != "127.0.0.1" {
+		t.Fatalf("inbounds = %v, want exactly the mixed one on loopback", after["inbounds"])
+	}
+	if _, err := buildCoreConfig(out, ""); err != nil {
+		t.Fatalf("buildCoreConfig rejected the hardened config: %v", err)
+	}
+}
+
 // hardenSample is a provider-like config: its own inbounds (open, no auth),
 // a verbose log, a private-IP outbound (see geoConfig in xray_test.go), blocks
 // hardenConfig must not touch and one it drops ("remarks").
