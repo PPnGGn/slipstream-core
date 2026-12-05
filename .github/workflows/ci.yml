@@ -36,5 +36,7 @@ jobs:
           go-version-file: go.mod
       - run: go vet ./...
       - run: go test -race ./core/ ./android/ ./desktop/ ./winvpn/
+      # The patched copy of the firewall library lives in a module of its own.
+      - run: go test -race github.com/tailscale/wf
       # The exe builds as it will be shipped.
       - run: go build -ldflags="-checklinkname=0 -s -w" -trimpath -o bin/slipstream-service.exe ./desktop

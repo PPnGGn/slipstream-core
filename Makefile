@@ -63,8 +63,10 @@ check: check-fmt vet vet-windows test vuln lint
 
 # Not the copy of the Go toolchain in .toolchain/: it is Go's own source, and the
 # directories that start with a dot are left out of ./... by the go tool already.
+# Nor third_party/: copies of other people's packages, kept as they were written
+# (third_party/wf/PATCHES.md lists what was changed).
 check-fmt:
-	@unformatted="$$(gofmt -l $$(find . -name '*.go' -not -path './.toolchain/*'))"; \
+	@unformatted="$$(gofmt -l $$(find . -name '*.go' -not -path './.toolchain/*' -not -path './third_party/*'))"; \
 	if [ -n "$$unformatted" ]; then echo "gofmt needs to be run on:"; echo "$$unformatted"; exit 1; fi
 
 test:
