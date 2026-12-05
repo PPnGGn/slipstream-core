@@ -38,7 +38,8 @@ var adapterGUID = windows.GUID{
 // traffic out of it (egress). It is the Tun of the controller.
 type tunBackend struct {
 	mu sync.Mutex
-	eg *egress // non-nil while the tunnel is up
+	eg *egress   // non-nil while the tunnel is up
+	fw *firewall // the rules of the tunnel, likewise
 }
 
 // Start brings the tunnel up, in the order that matters:
@@ -48,8 +49,9 @@ type tunBackend struct {
 //     routes exist, a socket that is not tied runs into the tunnel;
 //  2. the adapter, with its address, DNS and metric;
 //  3. the core (xray, and the network stack on the adapter);
-//  4. the routes: last, so that no traffic is sent into the adapter before
-//     something reads it.
+//  4. the firewall rules (DNS guard, IPv6 block, LAN, kill switch);
+//  5. the routes: last, so that no traffic is sent into the adapter before
+//     something reads it, and none before the rules are there.
 //
 // A failure at any step takes the earlier ones back.
 func (b *tunBackend) Start(configJson, assetDir string, opts TunOptions) error {
@@ -85,28 +87,44 @@ func (b *tunBackend) Start(configJson, assetDir string, opts TunOptions) error {
 		eg.Close()
 		return err
 	}
+	// The firewall before the routes: the moment traffic starts to flow into the
+	// tunnel, the DNS guard and the rest are already there. A tunnel without them
+	// is not what the user asked for, so a failure here fails the start.
+	fw, err := enableFirewall(uint64(luid), FirewallOptions{KillSwitch: opts.KillSwitch, IPv6: opts.IPv6, LanBypass: opts.LanBypass})
+	if err != nil {
+		_ = slipcore.Stop()
+		eg.Close()
+		return fmt.Errorf("the firewall rules of the tunnel: %w", err)
+	}
 	if err := addRoutes(luid, plan); err != nil {
+		_ = fw.Close()
 		_ = slipcore.Stop()
 		eg.Close()
 		return err
 	}
-	b.eg = eg
+	b.eg, b.fw = eg, fw
 
-	slipcore.LogInfo(fmt.Sprintf("tunnel is up: adapter %s, %s, DNS %v", adapterName, plan.Addr4, plan.DNS4), "service")
-	if opts.KillSwitch || !opts.IPv6 {
-		slipcore.LogInfo("the firewall rules (DNS leak guard, IPv6 block, kill switch) are not in this build yet", "service")
-	}
+	slipcore.LogInfo(fmt.Sprintf("tunnel is up: adapter %s, %s, DNS %v, kill switch %t, IPv6 %t, LAN bypass %t",
+		adapterName, plan.Addr4, plan.DNS4, opts.KillSwitch, opts.IPv6, opts.LanBypass), "service")
 	return nil
 }
 
 // Stop takes the tunnel down. Stopping the core closes the adapter, and an
 // adapter that is gone takes its address, its DNS and its routes with it: there
 // is nothing to undo one by one, and a service that dies leaves nothing behind
-// either. Safe to call when nothing runs.
+// either. The firewall rules go last: with the kill switch on, the traffic stays
+// blocked until the tunnel is really gone, and then the PC has its internet back
+// at once. Safe to call when nothing runs.
 func (b *tunBackend) Stop() error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	err := slipcore.Stop()
+	if b.fw != nil {
+		if ferr := b.fw.Close(); err == nil {
+			err = ferr
+		}
+		b.fw = nil
+	}
 	if b.eg != nil {
 		b.eg.Close()
 		b.eg = nil
