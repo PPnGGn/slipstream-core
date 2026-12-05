@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	slipcore "slipstream-core/core"
 )
 
 func uniquePipe() string {
@@ -98,6 +100,40 @@ func TestServeAndCtl(t *testing.T) {
 	}
 	if code := stop(); code != 0 {
 		t.Errorf("serve exit code = %d after being stopped", code)
+	}
+}
+
+// `serve -verbose` is for finding out why a tunnel does not carry traffic: xray
+// then writes who connected where, and why a connection failed, into the log of
+// the service. It lasts as long as the service does.
+func TestServeVerboseTurnsTheDetailedLogOnAndBackOff(t *testing.T) {
+	slipcore.SetVerboseLogs(false)
+	t.Cleanup(func() { slipcore.SetVerboseLogs(false) })
+
+	var out, errOut syncBuffer
+	stop := make(chan struct{})
+	done := make(chan int, 1)
+	pipe := uniquePipe()
+	go func() {
+		done <- run([]string{"serve", "-verbose", "-pipe", pipe, "-data", filepath.Join(t.TempDir(), "data")}, &out, &errOut, stop)
+	}()
+	deadline := time.Now().Add(10 * time.Second)
+	for !strings.Contains(out.String(), "serving on") {
+		if time.Now().After(deadline) {
+			close(stop)
+			t.Fatalf("serve never started: %q %q", out.String(), errOut.String())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !slipcore.VerboseLogs() {
+		t.Error("the detailed log is off while `serve -verbose` runs")
+	}
+	close(stop)
+	if code := <-done; code != 0 {
+		t.Errorf("exit code %d, stderr %q", code, errOut.String())
+	}
+	if slipcore.VerboseLogs() {
+		t.Error("the detailed log stayed on after the service stopped")
 	}
 }
 

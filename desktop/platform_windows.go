@@ -15,6 +15,7 @@ import (
 
 	"golang.org/x/sys/windows/svc"
 
+	slipcore "slipstream-core/core"
 	"slipstream-core/winvpn"
 )
 
@@ -53,11 +54,20 @@ func cmdServe(args []string, stdout, stderr io.Writer, stop <-chan struct{}) int
 	fs.Usage = func() { fmt.Fprint(stderr, usageText) }
 	pipe := fs.String("pipe", winvpn.DefaultPipeName, "name of the pipe")
 	data := fs.String("data", "", "folder for the files of the service")
+	verbose := fs.Bool("verbose", false, "log who connects where, and why a connection fails")
 	if err := fs.Parse(args); err != nil {
 		if err == flag.ErrHelp {
 			return 0
 		}
 		return 2
+	}
+	if *verbose {
+		// For finding out why a tunnel carries nothing: xray writes its access
+		// log and the reasons of failed connections, which a release keeps out of
+		// the log (they name the sites the user visits). Only for as long as this
+		// service runs.
+		slipcore.SetVerboseLogs(true)
+		defer slipcore.SetVerboseLogs(false)
 	}
 	opts := winvpn.Options{Paths: winvpn.DefaultPaths(), PipeName: *pipe}
 	if *data != "" {

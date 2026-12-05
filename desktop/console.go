@@ -22,6 +22,7 @@ Windows only:
                 to try it out without installing it
                   -pipe    name of the pipe (default SlipstreamCore)
                   -data    folder for the service's files (default %ProgramData%\Slipstream)
+                  -verbose log who connects where and why a connection fails (to find out why a tunnel is silent)
   ctl           send one request to a running service and print the answer
                   ctl [-pipe name] [-timeout 5s] <method> [params-json | @file]
                   methods: status start stop query_traffic query_memory measure_delay import_geo subscribe
