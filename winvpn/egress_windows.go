@@ -17,6 +17,8 @@ import (
 	"github.com/xtls/xray-core/transport/internet"
 	"golang.org/x/sys/windows"
 	"golang.zx2c4.com/wireguard/windows/tunnel/winipcfg"
+
+	slipcore "slipstream-core/core"
 )
 
 // The loop that has to be prevented. With the tunnel up, every packet of the PC
@@ -255,10 +257,26 @@ func (e *egress) refresh() error {
 			dns = append(dns, servers...)
 		}
 	}
-	egressV4.Store(idx4)
-	egressV6.Store(idx6)
+	prev4, prev6 := egressV4.Swap(idx4), egressV6.Swap(idx6)
 	e.res.set(pickDNS(dns, e.tunnelDNS, publicDNS4))
+	if idx4 != prev4 || idx6 != prev6 {
+		slipcore.LogInfo(fmt.Sprintf("egress: the core's own sockets leave through %s, %s",
+			describeEgress("IPv4", r4, ok4), describeEgress("IPv6", r6, ok6)), "winvpn")
+	}
 	return nil
+}
+
+// describeEgress names the adapter of one family for the log: the number, and
+// the name Windows shows for it, since a number alone says nothing to a person.
+func describeEgress(family string, r routeEntry, ok bool) string {
+	if !ok {
+		return family + " none"
+	}
+	name := "?"
+	if row, err := winipcfg.LUID(r.LUID).Interface(); err == nil {
+		name = row.Alias()
+	}
+	return fmt.Sprintf("%s interface %d (%s)", family, r.IfIndex, name)
 }
 
 // watch chooses again when the routing table changes. A change comes as a burst

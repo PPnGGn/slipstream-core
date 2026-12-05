@@ -4,13 +4,18 @@ package winvpn
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"net/netip"
+	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
 
 	"golang.org/x/sys/windows"
+
+	slipcore "slipstream-core/core"
 )
 
 // withEgress sets the indices the controller reads for the length of a test.
@@ -191,6 +196,56 @@ func TestStartEgressWorksAgainstThisPC(t *testing.T) {
 		t.Error("the resolver was not given back")
 	}
 	e.Close() // twice is fine
+}
+
+// The choice of the adapter is the first thing to look at when a tunnel carries
+// nothing (another VPN of the PC may have a better default route than the
+// cable), so the log of the service says which one it was.
+type captureLog struct {
+	mu    sync.Mutex
+	lines []string
+}
+
+func (c *captureLog) OnLog(level, message, source string) {
+	c.mu.Lock()
+	c.lines = append(c.lines, message)
+	c.mu.Unlock()
+}
+
+func (c *captureLog) has(substr string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, l := range c.lines {
+		if strings.Contains(l, substr) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestStartEgressLogsTheAdapterItChose(t *testing.T) {
+	defaultRoutesOrSkip(t)
+	logs := &captureLog{}
+	slipcore.SetLogHandler(logs)
+	t.Cleanup(func() { slipcore.SetLogHandler(nil) })
+
+	e, err := startEgress(netip.MustParseAddr("10.77.8.9"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+
+	want := fmt.Sprintf("interface %d", egressV4.Load())
+	deadline := time.Now().Add(3 * time.Second) // the log is handed over by a goroutine
+	for !logs.has(want) {
+		if time.Now().After(deadline) {
+			t.Fatalf("no log line says %q; got %q", want, logs.lines)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !logs.has("egress") {
+		t.Errorf("the line does not say what it is about: %q", logs.lines)
+	}
 }
 
 // Our own adapter must never be the answer, even when it has the best default
