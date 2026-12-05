@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"sync"
 	"time"
+
+	"github.com/xjasonlyu/tun2socks/v2/core/device"
 )
 
 // A session is one run of the VPN: xray, the tunnel stack on top of it and the
@@ -45,6 +47,24 @@ func StartFd(configJson string, fd int, assetDir string, httpSocket string) erro
 	})
 	if err != nil && !handedOver {
 		closeTunFd(fd)
+	}
+	return err
+}
+
+// StartDevice starts a session whose tunnel is dev, a packet device the platform
+// made itself (Windows: a Wintun adapter). The device must already carry the
+// addresses and DNS of the session; the routes may follow once StartDevice has
+// returned. StartDevice owns dev from the call on, whatever the result: it
+// closes it when the start fails or is refused, and Stop closes it. A failed
+// start leaves nothing running.
+func StartDevice(configJson string, dev device.Device, assetDir string) error {
+	handedOver := false // startTunDevice owns the device from its call on
+	err := startSession(configJson, assetDir, "", 0, func() error {
+		handedOver = true
+		return startTunDevice(dev)
+	})
+	if err != nil && !handedOver {
+		dev.Close()
 	}
 	return err
 }

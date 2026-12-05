@@ -98,6 +98,12 @@ type StartParams struct {
 	KillSwitch bool   `json:"killSwitch"`
 	IPv6       bool   `json:"ipv6"`
 	LanBypass  bool   `json:"lanBypass"`
+	// HijackDNS says that the config answers the system's DNS itself (the app
+	// injected its policy: port 53 on the "socks" inbound goes to dns-out). The
+	// adapter then gets a DNS address inside the tunnel for xray to catch; without
+	// it a public resolver, whose queries just travel through the tunnel. The same
+	// meaning as hijackDns of the Android app.
+	HijackDNS bool `json:"hijackDns"`
 }
 
 // TunOptions are the parts of StartParams the TUN mode cares about.
@@ -105,6 +111,7 @@ type TunOptions struct {
 	KillSwitch bool
 	IPv6       bool
 	LanBypass  bool
+	HijackDNS  bool
 }
 
 // StatusInfo is the state of the session, and the data of a "status" event.

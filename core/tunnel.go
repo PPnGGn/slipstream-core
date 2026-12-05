@@ -237,9 +237,35 @@ func startTun(fd int) error {
 		closeTunFd(fd)
 		return fmt.Errorf("failed to open the tun device: %w", err)
 	}
+	return attachDevice(dev, px) // closes the descriptor with the device on failure
+}
+
+// startTunDevice is startTun for a device the platform made itself (Windows: a
+// Wintun adapter), not a descriptor. The core owns the device from the call on:
+// it closes it when it refuses to start or fails, and stopTun closes it.
+func startTunDevice(dev device.Device) error {
+	fdMu.Lock()
+	defer fdMu.Unlock()
+
+	if fdActive != nil {
+		dev.Close()
+		return fmt.Errorf("tun2socks is already running")
+	}
+	px, ok := liveProxy()
+	if !ok {
+		dev.Close()
+		return fmt.Errorf("start tun: xray is not running")
+	}
+	return attachDevice(dev, px)
+}
+
+// attachDevice builds the network stack on dev and makes it the running
+// tunnel. The caller holds fdMu and has checked that no tunnel runs. When the
+// stack cannot be built the device is closed.
+func attachDevice(dev device.Device, px proxy.Proxy) error {
 	st, err := startStack(dev, px)
 	if err != nil {
-		dev.Close() // closes the descriptor with it
+		dev.Close()
 		return err
 	}
 	active := &fdTunnel{device: dev, stack: st}

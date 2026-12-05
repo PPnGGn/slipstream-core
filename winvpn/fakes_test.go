@@ -191,5 +191,5 @@ func sysproxyParams() StartParams {
 }
 
 func tunParams(killSwitch bool) StartParams {
-	return StartParams{ConfigJSON: testConfig, Mode: ModeTun, KillSwitch: killSwitch, IPv6: true, LanBypass: true}
+	return StartParams{ConfigJSON: testConfig, Mode: ModeTun, KillSwitch: killSwitch, IPv6: true, LanBypass: true, HijackDNS: true}
 }

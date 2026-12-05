@@ -183,7 +183,7 @@ func TestControllerTunModeUsesTheBackendOnly(t *testing.T) {
 	if addr != "" {
 		t.Errorf("a tunnel has no proxy address, got %q", addr)
 	}
-	if tun.gotOpts != (TunOptions{KillSwitch: true, IPv6: true, LanBypass: true}) || tun.gotConfig != testConfig {
+	if tun.gotOpts != (TunOptions{KillSwitch: true, IPv6: true, LanBypass: true, HijackDNS: true}) || tun.gotConfig != testConfig {
 		t.Errorf("the backend got %+v, config %q", tun.gotOpts, tun.gotConfig)
 	}
 	if start, _ := engine.calls(); start != 0 {

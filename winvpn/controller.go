@@ -121,7 +121,7 @@ func (c *Controller) Start(p StartParams) (string, error) {
 	var addr string
 	var err error
 	if p.Mode == ModeTun {
-		err = c.tun.Start(p.ConfigJSON, c.assetDir, TunOptions{KillSwitch: p.KillSwitch, IPv6: p.IPv6, LanBypass: p.LanBypass})
+		err = c.tun.Start(p.ConfigJSON, c.assetDir, TunOptions{KillSwitch: p.KillSwitch, IPv6: p.IPv6, LanBypass: p.LanBypass, HijackDNS: p.HijackDNS})
 	} else {
 		addr, err = c.engine.StartProxy(p.ConfigJSON, c.assetDir)
 	}
