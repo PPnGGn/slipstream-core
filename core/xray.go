@@ -95,9 +95,9 @@ func startXrayWith(configJson string, assetDir string, params proxyParams) error
 		_ = inst.Close()
 		return fmt.Errorf("%w: %w", errXrayStart, err)
 	}
-	if httpSocket != "" {
+	if params.httpSocket != "" {
 		// Restrict the Unix socket to the owner regardless of process umask.
-		_ = os.Chmod(httpSocket, 0o600)
+		_ = os.Chmod(params.httpSocket, 0o600)
 	}
 
 	InstallLogForwarding()
