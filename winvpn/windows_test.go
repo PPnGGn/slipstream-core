@@ -190,6 +190,34 @@ func openPair(t *testing.T) (server net.Conn) {
 	return server
 }
 
+// The installed service turns the check on: a connection whose process cannot
+// be found is refused rather than trusted. (A net.Pipe has no pipe handle to
+// ask about.)
+func TestConsoleUserOnlyRefusesWhatItCannotIdentify(t *testing.T) {
+	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+	if err := consoleUserOnly(b); err == nil {
+		t.Error("a connection with no pipe handle was let in")
+	}
+}
+
+// The person at the console is let in: the client of this test runs in the
+// session the test does, so the test can only speak for a console session of
+// its own.
+func TestConsoleUserOnlyLetsTheConsoleSessionIn(t *testing.T) {
+	var session uint32
+	if err := windows.ProcessIdToSessionId(uint32(os.Getpid()), &session); err != nil {
+		t.Fatal(err)
+	}
+	if console := windows.WTSGetActiveConsoleSessionId(); console != session {
+		t.Skipf("this process runs in session %d, the console is in session %d", session, console)
+	}
+	if err := consoleUserOnly(openPair(t)); err != nil {
+		t.Errorf("the console session was refused: %v", err)
+	}
+}
+
 func TestImporterReadsAsTheClientAndWritesAsTheService(t *testing.T) {
 	src, dst := t.TempDir(), t.TempDir()
 	writeFile(t, src, "geosite.dat", "the site base")

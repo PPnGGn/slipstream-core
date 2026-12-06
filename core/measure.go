@@ -167,6 +167,11 @@ func measureRequest(ctx context.Context, client *http.Client, rawURL string) (ti
 // goes, and a measurement that came out of `direct` would say nothing about
 // the server. The rest of the config, the dns block included, stays as it
 // is: the server's own name is resolved the way a real connection resolves it.
+//
+// The outbound tagged "proxy" must carry the traffic elsewhere: a `freedom`
+// outbound (or `direct`, its alias) would dial the target from this PC, so the
+// measurement would prove nothing about a server, and a config the app wrote
+// could use it to send a request of the service to a host of its choosing.
 func forceThroughProxy(configJson, host string) (string, error) {
 	var cfg map[string]any
 	if err := json.Unmarshal([]byte(configJson), &cfg); err != nil {
@@ -177,6 +182,10 @@ func forceThroughProxy(configJson, host string) (string, error) {
 	}
 
 	dedupeFoldedKeys(cfg)
+
+	if err := requireProxyOutbound(cfg); err != nil {
+		return "", err
+	}
 
 	rule := map[string]any{
 		"type":        "field",
@@ -214,4 +223,26 @@ func forceThroughProxy(configJson, host string) (string, error) {
 		return "", fmt.Errorf("measure: encode config: %w", err)
 	}
 	return string(out), nil
+}
+
+// requireProxyOutbound refuses a config that has no outbound to measure
+// through, or whose one outbound tagged "proxy" is not a proxy (see
+// forceThroughProxy).
+func requireProxyOutbound(cfg map[string]any) error {
+	rawOutbounds, _ := getFold(cfg, "outbounds")
+	outbounds, _ := rawOutbounds.([]any)
+	for _, raw := range outbounds {
+		outbound, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		if tag, _ := stringFold(outbound, "tag"); tag != OutboundTag {
+			continue
+		}
+		if !isProxyProtocol(outbound) {
+			return fmt.Errorf("measure: the outbound tagged %q is not a proxy: a measurement through it would leave directly", OutboundTag)
+		}
+		return nil
+	}
+	return fmt.Errorf("measure: the config has no outbound tagged %q", OutboundTag)
 }

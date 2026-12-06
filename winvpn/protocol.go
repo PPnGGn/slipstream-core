@@ -53,6 +53,7 @@ const (
 	CodeMeasureFailed = "measure_failed"
 	CodeGeoFailed     = "geo_failed"
 	CodeTooLarge      = "too_large"
+	CodeForbidden     = "forbidden"
 	CodeInternal      = "internal"
 )
 

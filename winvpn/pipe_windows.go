@@ -4,6 +4,8 @@ package winvpn
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net"
 	"strings"
 	"time"
@@ -75,4 +77,43 @@ func DialPipe(name string, timeout time.Duration) (net.Conn, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	return winio.DialPipeAccessImpLevel(ctx, PipePath(name), windows.GENERIC_READ|windows.GENERIC_WRITE, winio.PipeImpLevelImpersonation)
+}
+
+// The id WTSGetActiveConsoleSessionId returns when nobody is signed in at the
+// console.
+const noConsoleSession = 0xFFFFFFFF
+
+// consoleUserOnly refuses a connection that does not come from the session at
+// the console, the one the person sitting at the PC sees. The pipe lets in
+// every account that is logged on interactively, and on a PC that allows more
+// than one session at a time (fast user switching, a remote one) that is more
+// than the person whose traffic goes through the tunnel: another one could
+// start a tunnel of their own server or stop this one without a trace. The
+// process of the client is asked, not the account: the service is SYSTEM and
+// the app is the user, and the session is what tells who is behind it.
+//
+// An installed service turns it on (Options.ConsoleUserOnly); a service run by
+// hand for trying things out does not, so that the person trying them out may
+// be in any session.
+func consoleUserOnly(conn net.Conn) error {
+	pipe, ok := conn.(interface{ Fd() uintptr })
+	if !ok {
+		return errors.New("the connection cannot say which process is on the other side")
+	}
+	var pid uint32
+	if err := windows.GetNamedPipeClientProcessId(windows.Handle(pipe.Fd()), &pid); err != nil {
+		return fmt.Errorf("find the process of the client: %w", err)
+	}
+	var session uint32
+	if err := windows.ProcessIdToSessionId(pid, &session); err != nil {
+		return fmt.Errorf("find the session of the client: %w", err)
+	}
+	console := windows.WTSGetActiveConsoleSessionId()
+	if console == noConsoleSession {
+		return errors.New("nobody is signed in at the console")
+	}
+	if session != console {
+		return fmt.Errorf("the client runs in session %d while the person at the console is in session %d", session, console)
+	}
+	return nil
 }

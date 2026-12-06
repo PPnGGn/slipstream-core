@@ -1,8 +1,10 @@
 package core
 
 import (
+	"bufio"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -22,14 +24,112 @@ import (
 // running at the same time is left as it was.
 
 // measureConfig has a working `proxy` outbound and a routing that sends
-// everything to a blackhole: the measurement has to get through anyway.
-const measureConfig = `{
+// everything to a blackhole: the measurement has to get through anyway. The
+// proxy is a real one: a measurement through `freedom` would leave directly
+// and prove nothing about a server, and MeasureDelay refuses it.
+func measureConfig(t *testing.T) string {
+	t.Helper()
+	host, port := socksProxy(t)
+	return fmt.Sprintf(`{
 	"outbounds": [
-		{"protocol": "freedom", "tag": "proxy"},
+		{"protocol": "socks", "tag": "proxy",
+		 "settings": {"servers": [{"address": %q, "port": %d}]}},
 		{"protocol": "blackhole", "tag": "block"}
 	],
 	"routing": {"rules": [{"type": "field", "network": "tcp,udp", "outboundTag": "block"}]}
-}`
+}`, host, port)
+}
+
+// socksProxy is the smallest proxy a test can put in the way: SOCKS5, no
+// password, CONNECT only. It dials what the measurement asks for, so the whole
+// path of a real server is exercised: the transport of xray, the outbound, the
+// connection to the target and the two HTTP requests.
+func socksProxy(t *testing.T) (host string, port int) {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen for the test proxy: %v", err)
+	}
+	t.Cleanup(func() { _ = l.Close() })
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go serveSocks(c)
+		}
+	}()
+	addr := l.Addr().(*net.TCPAddr)
+	return addr.IP.String(), addr.Port
+}
+
+// serveSocks relays one SOCKS5 CONNECT. Anything but that closes the connection:
+// the tests only ask it to dial a target.
+func serveSocks(c net.Conn) {
+	defer c.Close()
+	br := bufio.NewReader(c)
+
+	hello := make([]byte, 2)
+	if _, err := io.ReadFull(br, hello); err != nil || hello[0] != 5 {
+		return
+	}
+	if _, err := io.CopyN(io.Discard, br, int64(hello[1])); err != nil {
+		return
+	}
+	if _, err := c.Write([]byte{5, 0}); err != nil { // no password, as offered
+		return
+	}
+
+	head := make([]byte, 4)
+	if _, err := io.ReadFull(br, head); err != nil || head[0] != 5 || head[1] != 1 {
+		return
+	}
+	var target string
+	switch head[3] {
+	case 1:
+		b := make([]byte, 4)
+		if _, err := io.ReadFull(br, b); err != nil {
+			return
+		}
+		target = net.IP(b).String()
+	case 3:
+		n := make([]byte, 1)
+		if _, err := io.ReadFull(br, n); err != nil {
+			return
+		}
+		b := make([]byte, n[0])
+		if _, err := io.ReadFull(br, b); err != nil {
+			return
+		}
+		target = string(b)
+	case 4:
+		b := make([]byte, 16)
+		if _, err := io.ReadFull(br, b); err != nil {
+			return
+		}
+		target = net.IP(b).String()
+	default:
+		return
+	}
+	rawPort := make([]byte, 2)
+	if _, err := io.ReadFull(br, rawPort); err != nil {
+		return
+	}
+	addr := net.JoinHostPort(target, strconv.Itoa(int(rawPort[0])<<8|int(rawPort[1])))
+
+	dst, err := net.Dial("tcp", addr)
+	if err != nil {
+		_, _ = c.Write([]byte{5, 4, 0, 1, 0, 0, 0, 0, 0, 0}) // host unreachable
+		return
+	}
+	defer dst.Close()
+	if _, err := c.Write([]byte{5, 0, 0, 1, 0, 0, 0, 0, 0, 0}); err != nil {
+		return
+	}
+	go func() { _, _ = io.Copy(dst, br) }()
+	_, _ = io.Copy(c, dst)
+}
 
 // rulesOf decodes the routing rules of a config, in order.
 func rulesOf(t *testing.T, configJson string) []map[string]any {
@@ -46,7 +146,7 @@ func rulesOf(t *testing.T, configJson string) []map[string]any {
 }
 
 func TestForceThroughProxyPutsItsRuleFirst(t *testing.T) {
-	out, err := forceThroughProxy(measureConfig, "www.gstatic.com")
+	out, err := forceThroughProxy(measureConfig(t), "www.gstatic.com")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,7 +167,7 @@ func TestForceThroughProxyPutsItsRuleFirst(t *testing.T) {
 }
 
 func TestForceThroughProxyMatchesAnIPByAddress(t *testing.T) {
-	out, err := forceThroughProxy(measureConfig, "127.0.0.1")
+	out, err := forceThroughProxy(measureConfig(t), "127.0.0.1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -78,7 +178,7 @@ func TestForceThroughProxyMatchesAnIPByAddress(t *testing.T) {
 }
 
 func TestForceThroughProxyCreatesTheRoutingWhenThereIsNone(t *testing.T) {
-	out, err := forceThroughProxy(`{"outbounds": [{"protocol": "freedom", "tag": "proxy"}]}`, "example.com")
+	out, err := forceThroughProxy(`{"outbounds": [{"protocol": "socks", "tag": "proxy"}]}`, "example.com")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -88,7 +188,7 @@ func TestForceThroughProxyCreatesTheRoutingWhenThereIsNone(t *testing.T) {
 }
 
 func TestForceThroughProxyKeepsTheRestOfTheConfig(t *testing.T) {
-	in := `{"dns": {"servers": ["1.1.1.1"]}, "outbounds": [{"protocol": "freedom", "tag": "proxy"}], "routing": {"domainStrategy": "IPIfNonMatch", "rules": []}}`
+	in := `{"dns": {"servers": ["1.1.1.1"]}, "outbounds": [{"protocol": "socks", "tag": "proxy"}], "routing": {"domainStrategy": "IPIfNonMatch", "rules": []}}`
 	out, err := forceThroughProxy(in, "example.com")
 	if err != nil {
 		t.Fatal(err)
@@ -108,6 +208,24 @@ func TestForceThroughProxyRefusesWhatIsNotAConfig(t *testing.T) {
 	}
 }
 
+// A measurement through `freedom` (or `direct`, its alias) would leave with the
+// address of the PC and say nothing about a server. With no proxy at all there
+// is nothing to measure either.
+func TestForceThroughProxyRefusesAnOutboundThatIsNotAProxy(t *testing.T) {
+	for _, in := range []string{
+		`{"outbounds": [{"protocol": "freedom", "tag": "proxy"}]}`,
+		`{"outbounds": [{"protocol": "direct", "tag": "proxy"}]}`,
+		`{"outbounds": [{"protocol": "blackhole", "tag": "proxy"}]}`,
+		`{"outbounds": [{"protocol": "dns", "tag": "proxy"}]}`,
+		`{"outbounds": [{"protocol": "freedom", "tag": "direct"}]}`,
+		`{"outbounds": []}`,
+	} {
+		if _, err := forceThroughProxy(in, "example.com"); err == nil {
+			t.Errorf("%s: prepared a measurement through it", in)
+		}
+	}
+}
+
 // target is a server that answers 204 and counts the requests it got.
 func target(t *testing.T) (url string, requests *atomic.Int32) {
 	t.Helper()
@@ -123,7 +241,7 @@ func target(t *testing.T) (url string, requests *atomic.Int32) {
 func TestMeasureDelayGoesThroughProxyWhateverTheRoutingSays(t *testing.T) {
 	url, _ := target(t)
 
-	ms, err := MeasureDelay(measureConfig, "", url, 5000)
+	ms, err := MeasureDelay(measureConfig(t), "", url, 5000)
 	if err != nil {
 		t.Fatalf("MeasureDelay: %v", err)
 	}
@@ -137,7 +255,7 @@ func TestMeasureDelayGoesThroughProxyWhateverTheRoutingSays(t *testing.T) {
 func TestMeasureDelayAsksTwice(t *testing.T) {
 	url, requests := target(t)
 
-	if _, err := MeasureDelay(measureConfig, "", url, 5000); err != nil {
+	if _, err := MeasureDelay(measureConfig(t), "", url, 5000); err != nil {
 		t.Fatal(err)
 	}
 	if got := requests.Load(); got != 2 {
@@ -152,7 +270,7 @@ func TestMeasureDelayFailsWithinTheTimeoutWhenNothingAnswers(t *testing.T) {
 	}
 
 	start := time.Now()
-	_, err = MeasureDelay(measureConfig, "", "http://127.0.0.1:"+strconv.Itoa(port)+"/", 1500)
+	_, err = MeasureDelay(measureConfig(t), "", "http://127.0.0.1:"+strconv.Itoa(port)+"/", 1500)
 	if err == nil {
 		t.Fatal("no error for a port nobody listens on")
 	}
@@ -201,13 +319,14 @@ func TestMeasureDelayFailsWhenTheServerAnswersWithAnError(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	if _, err := MeasureDelay(measureConfig, "", srv.URL, 3000); err == nil {
+	if _, err := MeasureDelay(measureConfig(t), "", srv.URL, 3000); err == nil {
 		t.Fatal("a 502 is not a working server, but there was no error")
 	}
 }
 
 func TestMeasureDelayRefusesWhatCannotBeMeasured(t *testing.T) {
 	url, _ := target(t)
+	cfg := measureConfig(t)
 	cases := map[string]struct {
 		config, url string
 		timeoutMs   int
@@ -215,10 +334,11 @@ func TestMeasureDelayRefusesWhatCannotBeMeasured(t *testing.T) {
 		"no config":    {"", url, 1000},
 		"not a config": {"not json", url, 1000},
 		"no proxy":     {`{"outbounds": [{"protocol": "freedom", "tag": "direct"}]}`, url, 1000},
-		"bad url":      {measureConfig, "://nope", 1000},
-		"no host":      {measureConfig, "http:///x", 1000},
-		"not http":     {measureConfig, "ftp://example.com/", 1000},
-		"zero timeout": {measureConfig, url, 0},
+		"direct proxy": {`{"outbounds": [{"protocol": "freedom", "tag": "proxy"}]}`, url, 1000},
+		"bad url":      {cfg, "://nope", 1000},
+		"no host":      {cfg, "http:///x", 1000},
+		"not http":     {cfg, "ftp://example.com/", 1000},
+		"zero timeout": {cfg, url, 0},
 	}
 	for name, c := range cases {
 		if _, err := MeasureDelay(c.config, "", c.url, c.timeoutMs); err == nil {
@@ -236,7 +356,7 @@ func TestMeasureDelayLeavesTheAssetDirOfTheSession(t *testing.T) {
 	t.Cleanup(func() { setAssetDir("") })
 	url, _ := target(t)
 
-	if _, err := MeasureDelay(measureConfig, "", url, 5000); err != nil {
+	if _, err := MeasureDelay(measureConfig(t), "", url, 5000); err != nil {
 		t.Fatal(err)
 	}
 	if got := os.Getenv("XRAY_LOCATION_ASSET"); got != dir {
@@ -253,7 +373,7 @@ func TestMeasureDelayKeepsTheLogsOfTheSession(t *testing.T) {
 	InstallLogForwarding()
 	url, _ := target(t)
 
-	if _, err := MeasureDelay(measureConfig, "", url, 5000); err != nil {
+	if _, err := MeasureDelay(measureConfig(t), "", url, 5000); err != nil {
 		t.Fatal(err)
 	}
 	xraylog.Record(&xraylog.GeneralMessage{Severity: xraylog.Severity_Warning, Content: "after the measurement"})
@@ -267,7 +387,7 @@ func TestMeasureDelayKeepsTheLogsOfTheSession(t *testing.T) {
 // be stopped by Stop and must not stop a session that is running.
 func TestMeasureDelayDoesNotTouchARunningSession(t *testing.T) {
 	t.Cleanup(func() { _ = stopXray() })
-	if err := startXray(measureConfig, "", ""); err != nil {
+	if err := startXray(measureConfig(t), "", ""); err != nil {
 		t.Fatalf("startXray: %v", err)
 	}
 	mu.Lock()
@@ -275,7 +395,7 @@ func TestMeasureDelayDoesNotTouchARunningSession(t *testing.T) {
 	mu.Unlock()
 	url, _ := target(t)
 
-	if _, err := MeasureDelay(measureConfig, "", url, 5000); err != nil {
+	if _, err := MeasureDelay(measureConfig(t), "", url, 5000); err != nil {
 		t.Fatal(err)
 	}
 
@@ -285,20 +405,20 @@ func TestMeasureDelayDoesNotTouchARunningSession(t *testing.T) {
 	if before == nil || after != before {
 		t.Fatal("the session instance changed")
 	}
-	if _, err := MeasureDelay(measureConfig, "", url, 5000); err != nil {
+	if _, err := MeasureDelay(measureConfig(t), "", url, 5000); err != nil {
 		t.Fatalf("a second measurement beside the session: %v", err)
 	}
 }
 
 func TestMeasureDelayClosesItsXray(t *testing.T) {
 	url, _ := target(t)
-	if _, err := MeasureDelay(measureConfig, "", url, 5000); err != nil {
+	if _, err := MeasureDelay(measureConfig(t), "", url, 5000); err != nil {
 		t.Fatal(err)
 	}
 	// A call that left its xray running would hold state the next one trips
 	// over; several in a row show it.
 	for i := 0; i < 3; i++ {
-		if _, err := MeasureDelay(measureConfig, "", url, 5000); err != nil {
+		if _, err := MeasureDelay(measureConfig(t), "", url, 5000); err != nil {
 			t.Fatalf("call %d: %v", i+1, err)
 		}
 	}
@@ -310,11 +430,11 @@ func TestMeasureDelayClosesItsXray(t *testing.T) {
 func TestForceThroughProxyHandlesCaseFoldedRoutingKeys(t *testing.T) {
 	cases := map[string]string{
 		"capital_routing_and_rules": `{
-			"outbounds": [{"protocol": "freedom", "tag": "proxy"}, {"protocol": "blackhole", "tag": "block"}],
+			"outbounds": [{"protocol": "socks", "tag": "proxy", "settings": {"servers": [{"address": "127.0.0.1", "port": 1080}]}}, {"protocol": "blackhole", "tag": "block"}],
 			"Routing": {"Rules": [{"type": "field", "network": "tcp,udp", "outboundTag": "block"}]}
 		}`,
 		"unicode_long_s_rules": `{
-			"outbounds": [{"protocol": "freedom", "tag": "proxy"}, {"protocol": "blackhole", "tag": "block"}],
+			"outbounds": [{"protocol": "socks", "tag": "proxy", "settings": {"servers": [{"address": "127.0.0.1", "port": 1080}]}}, {"protocol": "blackhole", "tag": "block"}],
 			"routing": {"rule\u017f": [{"type": "field", "network": "tcp,udp", "outboundTag": "block"}]}
 		}`,
 	}

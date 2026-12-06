@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"net/url"
 	"time"
 )
 
@@ -36,10 +35,11 @@ const (
 // answered in order. A connection that says nothing for the idle time is closed;
 // the app opens one connection per request, which is cheap on a pipe.
 type Server struct {
-	ctl     *Controller
-	geo     GeoImporter
-	maxLine int
-	idle    time.Duration
+	ctl       *Controller
+	geo       GeoImporter
+	maxLine   int
+	idle      time.Duration
+	authorize func(net.Conn) error
 }
 
 // ServerOption changes a Server; the tests use them to make limits small.
@@ -50,6 +50,14 @@ func WithMaxLine(n int) ServerOption { return func(s *Server) { s.maxLine = n } 
 
 // WithIdleTimeout sets how long a connection may stay silent before it is closed.
 func WithIdleTimeout(d time.Duration) ServerOption { return func(s *Server) { s.idle = d } }
+
+// WithAuthorizer makes every connection pass fn before it is served, and a
+// connection fn refuses is closed with a "forbidden" answer (see ServeConn).
+// The installed service uses it to keep everyone but the person at the console
+// from the tunnel, see consoleUserOnly.
+func WithAuthorizer(fn func(net.Conn) error) ServerOption {
+	return func(s *Server) { s.authorize = fn }
+}
 
 // NewServer makes a server for ctl. geo may be nil where geo import is not
 // available; the method then answers "not_supported".
@@ -77,9 +85,19 @@ func (s *Server) Serve(l net.Listener) error {
 	}
 }
 
-// ServeConn serves one connection until it ends, and closes it.
+// ServeConn serves one connection until it ends, and closes it. A connection
+// the authorizer turns away gets one error line and nothing else.
 func (s *Server) ServeConn(conn net.Conn) {
 	defer conn.Close()
+
+	if s.authorize != nil {
+		if err := s.authorize(conn); err != nil {
+			// The answer is a line like any other, so that the app can say why
+			// instead of "the service is not running".
+			s.write(conn, Response{Error: &RPCError{Code: CodeForbidden, Message: err.Error()}})
+			return
+		}
+	}
 
 	scanner := bufio.NewScanner(conn)
 	initial := min(4096, s.maxLine)
@@ -235,10 +253,11 @@ func (s *Server) measureDelay(req Request) Response {
 	if err := json.Unmarshal(req.Params, &p); err != nil || p.ConfigJSON == "" || p.URL == "" {
 		return fail(req.ID, CodeBadRequest, errors.New("measure_delay: configJson and url are required"))
 	}
-	// The service makes this request with its own rights, so only the web's two
-	// schemes are let through.
-	if u, err := url.Parse(p.URL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return fail(req.ID, CodeBadRequest, errors.New("measure_delay: the url must be http or https"))
+	// The service makes this request with its own rights, so the URL must lead
+	// to the internet: checkMeasureURL refuses the PC itself, its network and
+	// anything that is not a plain web request.
+	if err := checkMeasureURL(p.URL); err != nil {
+		return fail(req.ID, CodeBadRequest, fmt.Errorf("measure_delay: %w", err))
 	}
 	if p.TimeoutMs == 0 {
 		p.TimeoutMs = defaultMeasureMs

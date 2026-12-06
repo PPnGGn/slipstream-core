@@ -22,11 +22,18 @@ type Options struct {
 	// Harden puts the access rules of an installed service on its folders. A
 	// service run by hand leaves them alone, see EnsureDirs.
 	Harden bool
+	// ConsoleUserOnly lets only the session at the console control the service:
+	// the pipe lets in every account logged on to the PC, and another one must
+	// not be able to start or stop the tunnel of the person sitting at it. The
+	// installed service turns it on; a service run by hand for trying things
+	// out leaves it off, so that the person trying them out may be in any
+	// session.
+	ConsoleUserOnly bool
 }
 
 // ServiceOptions are the options of the installed service.
 func ServiceOptions() Options {
-	return Options{Paths: DefaultPaths(), PipeName: DefaultPipeName, Harden: true}
+	return Options{Paths: DefaultPaths(), PipeName: DefaultPipeName, Harden: true, ConsoleUserOnly: true}
 }
 
 // App is the service when it runs, whoever started it (the service manager, or
@@ -74,7 +81,11 @@ func Start(opts Options) (*App, error) {
 		fmt.Fprintf(logs, "%s the protected tunnel is back\n", time.Now().Format("2006-01-02 15:04:05.000"))
 	}
 
-	srv := NewServer(ctl, NewGeoImporter(opts.Paths.Assets))
+	var serverOpts []ServerOption
+	if opts.ConsoleUserOnly {
+		serverOpts = append(serverOpts, WithAuthorizer(consoleUserOnly))
+	}
+	srv := NewServer(ctl, NewGeoImporter(opts.Paths.Assets), serverOpts...)
 	go func() {
 		defer close(a.served)
 		if err := srv.Serve(l); err != nil {
