@@ -175,5 +175,10 @@ type Engine interface {
 // goes through the tunnel; Stop leaves no adapter and no route behind.
 type Tun interface {
 	Start(configJson, assetDir string, opts TunOptions) error
+	// Restart brings the tunnel up again without taking the firewall down: the
+	// traffic stays blocked while there is no tunnel. It is what a reconnect
+	// after a lost tunnel uses, so that the moment between the old session and
+	// the new one does not leak.
+	Restart(configJson, assetDir string, opts TunOptions) error
 	Stop() error
 }

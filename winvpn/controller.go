@@ -36,6 +36,24 @@ type Controller struct {
 	killSwitch  bool
 	trafficStop chan struct{}
 	trafficWG   sync.WaitGroup
+	// tunnelLostAgain says that the tunnel a reconnect just built died before
+	// the loop could declare it up. The loop then tries again instead of
+	// claiming a connection that no longer exists.
+	tunnelLostAgain bool
+
+	// reconnectEvery is the wait before the next attempt to bring a held tunnel
+	// back; the tests make it short. The attempt itself runs under opMu.
+	reconnectEvery func(attempt int) time.Duration
+	// lastStart and lastOpts are the request that brought the held session up,
+	// kept so a reconnect can repeat it without the app.
+	lastStart StartParams
+	lastOpts  TunOptions
+	// reconnectCancel and reconnectDone belong to the reconnect goroutine, if
+	// one runs. reconnectMu guards them; they are not under mu because stopping
+	// the goroutine must not wait while mu is held.
+	reconnectMu     sync.Mutex
+	reconnectCancel chan struct{}
+	reconnectDone   chan struct{}
 
 	subMu sync.Mutex
 	subs  map[*Subscription]struct{}
@@ -50,18 +68,33 @@ func WithClock(now func() time.Time) Option { return func(c *Controller) { c.now
 // WithTrafficInterval sets how often the traffic is reported, a second by default.
 func WithTrafficInterval(d time.Duration) Option { return func(c *Controller) { c.trafficEvery = d } }
 
+// WithReconnectBackoff sets how long a held tunnel waits before it tries to come
+// back. The tests make it short.
+func WithReconnectBackoff(f func(attempt int) time.Duration) Option {
+	return func(c *Controller) { c.reconnectEvery = f }
+}
+
+// defaultReconnectBackoff waits a second, then doubles, up to half a minute.
+func defaultReconnectBackoff(attempt int) time.Duration {
+	if attempt > 5 {
+		attempt = 5
+	}
+	return min(time.Second<<attempt, 30*time.Second)
+}
+
 // NewController makes a controller for engine. tun may be nil where there is
 // no TUN backend; a start in TUN mode is then refused. assetDir is the folder
 // of the geo bases the core reads, the service's own.
 func NewController(engine Engine, tun Tun, assetDir string, opts ...Option) *Controller {
 	c := &Controller{
-		engine:       engine,
-		tun:          tun,
-		assetDir:     assetDir,
-		now:          time.Now,
-		trafficEvery: time.Second,
-		status:       StatusInfo{State: StateDisconnected},
-		subs:         map[*Subscription]struct{}{},
+		engine:         engine,
+		tun:            tun,
+		assetDir:       assetDir,
+		now:            time.Now,
+		trafficEvery:   time.Second,
+		reconnectEvery: defaultReconnectBackoff,
+		status:         StatusInfo{State: StateDisconnected},
+		subs:           map[*Subscription]struct{}{},
 	}
 	for _, opt := range opts {
 		opt(c)
@@ -91,9 +124,13 @@ func (c *Controller) setStatus(s StatusInfo) {
 //
 // A request that cannot work is refused before anything starts: ErrBadRequest
 // for what is wrong with it, ErrNotSupported for a mode this service does not
-// have, ErrBusy while a session is up or on its way (or held by the kill switch,
-// which only a Stop ends). A start that fails leaves nothing running and the
-// state "error", from which the next Start is allowed.
+// have, ErrBusy while a session is up or on its way. A start that fails leaves
+// nothing running and the state "error", from which the next Start is allowed.
+//
+// A session held by the kill switch (StateBlocked) or left in "error" by a
+// failed reconnect still has its firewall up, so a Start reconnects it in place:
+// the tunnel is built again under the same rules and the traffic is never let
+// out in between.
 func (c *Controller) Start(p StartParams) (string, error) {
 	if p.ConfigJSON == "" {
 		return "", fmt.Errorf("%w: the config is empty", ErrBadRequest)
@@ -105,26 +142,37 @@ func (c *Controller) Start(p StartParams) (string, error) {
 		return "", fmt.Errorf("%w: the tun mode is not available in this service", ErrNotSupported)
 	}
 
+	// A reconnect loop from a lost tunnel must not race this start. It is
+	// stopped before opMu: the loop takes opMu for every attempt.
+	c.stopReconnect()
+
 	c.opMu.Lock()
 	defer c.opMu.Unlock()
 
 	c.mu.Lock()
-	switch c.status.State {
-	case StateConnecting, StateConnected, StateDisconnecting, StateBlocked:
-		c.mu.Unlock()
+	state, wasActive := c.status.State, c.active
+	c.mu.Unlock()
+	switch state {
+	case StateConnecting, StateConnected, StateDisconnecting:
 		return "", ErrBusy
 	}
-	c.mu.Unlock()
+	if wasActive && p.Mode != ModeTun {
+		return "", ErrBusy
+	}
 
 	c.setStatus(StatusInfo{State: StateConnecting, Mode: p.Mode})
 
 	killSwitch := p.KillSwitchOn()
+	opts := TunOptions{KillSwitch: killSwitch, IPv6: p.IPv6, LanBypass: p.LanBypass, HijackDNS: p.HijackDNS}
 	var addr string
 	var err error
-	if p.Mode == ModeTun {
-		err = c.tun.Start(p.ConfigJSON, c.assetDir, TunOptions{KillSwitch: killSwitch, IPv6: p.IPv6, LanBypass: p.LanBypass, HijackDNS: p.HijackDNS})
-	} else {
+	switch {
+	case p.Mode != ModeTun:
 		addr, err = c.engine.StartProxy(p.ConfigJSON, c.assetDir)
+	case wasActive:
+		err = c.tun.Restart(p.ConfigJSON, c.assetDir, opts)
+	default:
+		err = c.tun.Start(p.ConfigJSON, c.assetDir, opts)
 	}
 	if err != nil {
 		c.setStatus(StatusInfo{State: StateError, Mode: p.Mode, Error: err.Error()})
@@ -134,6 +182,7 @@ func (c *Controller) Start(p StartParams) (string, error) {
 	c.mu.Lock()
 	c.active = true
 	c.killSwitch = killSwitch
+	c.lastStart, c.lastOpts = p, opts
 	c.mu.Unlock()
 	c.setStatus(StatusInfo{State: StateConnected, Mode: p.Mode, ListenAddr: addr, ConnectedAtEpochMs: c.now().UnixMilli()})
 	c.startTraffic()
@@ -144,6 +193,7 @@ func (c *Controller) Start(p StartParams) (string, error) {
 // time and any number of times. A session that cannot be stopped cleanly ends
 // in the state "error" and the error comes back.
 func (c *Controller) Stop() error {
+	c.stopReconnect()
 	c.opMu.Lock()
 	defer c.opMu.Unlock()
 	return c.stopLocked("")
@@ -200,11 +250,27 @@ func (c *Controller) Close() error {
 
 // OnTunnelLost is told by the core that the device the packets come from died
 // under a running session (core.TunnelHandler). It does nothing when no session
-// is connected. With the kill switch the session stays up with its routes and
-// rules, so the traffic stays blocked: the state is "blocked" until the app
-// stops it or reconnects. Without it the session is closed and ends in "error"
-// with the reason.
+// is connected. With the kill switch the session stays up with its rules, so the
+// traffic stays blocked and the controller tries to bring the tunnel back at
+// once; the state is "blocked" until it succeeds or the app stops it. Without
+// the kill switch the session is closed and ends in "error" with the reason.
 func (c *Controller) OnTunnelLost(reason string) {
+	// A loss reported while a reconnect is under way is the tunnel the loop just
+	// built dying at once. Do not start a second loop; tell the running one to
+	// try again, so it does not declare a connection that is already gone.
+	c.mu.Lock()
+	held := c.active && c.status.State == StateBlocked
+	if held {
+		c.tunnelLostAgain = true
+		c.mu.Unlock()
+		return
+	}
+	c.mu.Unlock()
+
+	// The reconnect loop of a previous loss takes opMu; stop it before taking
+	// opMu here, or the two would wait for each other.
+	c.stopReconnect()
+
 	c.opMu.Lock()
 	defer c.opMu.Unlock()
 
@@ -212,6 +278,7 @@ func (c *Controller) OnTunnelLost(reason string) {
 	live := c.active && c.status.State == StateConnected
 	hold := c.killSwitch
 	mode := c.status.Mode
+	c.tunnelLostAgain = false
 	c.mu.Unlock()
 	if !live {
 		return
@@ -221,9 +288,114 @@ func (c *Controller) OnTunnelLost(reason string) {
 	if hold {
 		c.stopTraffic()
 		c.setStatus(StatusInfo{State: StateBlocked, Mode: mode, Error: reason})
+		c.startReconnect()
 		return
 	}
 	_ = c.stopLocked(reason)
+}
+
+// startReconnect runs the loop that brings a held tunnel back. The caller holds
+// opMu; the loop takes it for every attempt, so Stop and Start can take over
+// between attempts.
+func (c *Controller) startReconnect() {
+	cancel := make(chan struct{})
+	done := make(chan struct{})
+	c.reconnectMu.Lock()
+	c.reconnectCancel, c.reconnectDone = cancel, done
+	c.reconnectMu.Unlock()
+	go func() {
+		defer close(done)
+		c.reconnectLoop(cancel)
+	}()
+}
+
+// stopReconnect cancels a running reconnect loop and waits for it to end. It
+// must be called without opMu held: the loop takes opMu for every attempt.
+func (c *Controller) stopReconnect() {
+	c.reconnectMu.Lock()
+	cancel, done := c.reconnectCancel, c.reconnectDone
+	c.reconnectCancel, c.reconnectDone = nil, nil
+	c.reconnectMu.Unlock()
+	if cancel != nil {
+		close(cancel)
+	}
+	if done != nil {
+		<-done
+	}
+}
+
+// reconnectLoop brings a held tunnel back, waiting longer between attempts. It
+// holds the firewall of the held session all along (the backend's Restart does
+// not touch it), so a failed attempt leaves the traffic blocked rather than out.
+func (c *Controller) reconnectLoop(cancel <-chan struct{}) {
+	for attempt := 0; ; attempt++ {
+		select {
+		case <-cancel:
+			return
+		default:
+		}
+
+		c.opMu.Lock()
+		select {
+		case <-cancel:
+			c.opMu.Unlock()
+			return
+		default:
+		}
+		c.mu.Lock()
+		held := c.active && c.status.State == StateBlocked && c.status.Mode == ModeTun
+		params, opts := c.lastStart, c.lastOpts
+		c.mu.Unlock()
+		if !held {
+			c.opMu.Unlock()
+			return
+		}
+
+		err := c.tun.Restart(params.ConfigJSON, c.assetDir, opts)
+		if err == nil {
+			// Do not declare a connection that Stop cancelled while the restart
+			// ran: Stop is waiting for this loop and will take the session down.
+			select {
+			case <-cancel:
+				c.opMu.Unlock()
+				return
+			default:
+			}
+			c.mu.Lock()
+			again := c.tunnelLostAgain
+			c.tunnelLostAgain = false
+			c.active = true
+			c.mu.Unlock()
+			if !again {
+				c.setStatus(StatusInfo{State: StateConnected, Mode: ModeTun, ConnectedAtEpochMs: c.now().UnixMilli()})
+				c.startTraffic()
+				c.opMu.Unlock()
+				return
+			}
+			// It died as soon as it came up: wait and try again instead of
+			// claiming a connection that no longer exists.
+			c.opMu.Unlock()
+			select {
+			case <-cancel:
+				return
+			case <-time.After(c.reconnectEvery(attempt)):
+			}
+			continue
+		}
+		c.opMu.Unlock()
+
+		c.publishEvent(Event{Name: EventLog, Data: LogInfo{
+			Level:       "warning",
+			Source:      "winvpn",
+			TimestampMs: c.now().UnixMilli(),
+			Message:     fmt.Sprintf("reconnect attempt %d failed: %v", attempt+1, err),
+		}})
+		select {
+		case <-cancel:
+			return
+		case <-time.After(c.reconnectEvery(attempt)):
+		}
+	}
 }
 
 // OnLog forwards a log line of the core to the subscribers (core.LogHandler).

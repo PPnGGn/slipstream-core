@@ -25,7 +25,22 @@ var firewallSublayer = wf.SublayerID(windows.GUID{
 // however it ends (killed from the task manager, crashed, power cut). That is the
 // whole safety of a kill switch: a block that outlived its program would leave
 // the PC without internet until somebody found it. These rules cannot.
-type firewall struct{ sess *wf.Session }
+//
+// The ids of the rules are kept: a reconnect brings a new adapter with a new
+// LUID, and the tunnel permit has to move to it without the blocks coming down
+// in between (see setTunnelLUID).
+type firewall struct {
+	sess  *wf.Session
+	appID string
+	added []addedRule
+}
+
+// addedRule is one rule of planFirewall as it went into the system: the plan it
+// came from and the ids of the filters it became (one per family).
+type addedRule struct {
+	rule fwRule
+	ids  []wf.RuleID
+}
 
 // enableFirewall puts the rules planFirewall makes into the system. tunnelLUID is
 // the adapter of the tunnel, the one "permit the tunnel" lets everything through.
@@ -50,7 +65,7 @@ func enableFirewall(tunnelLUID uint64, opts FirewallOptions) (*firewall, error) 
 	if err != nil {
 		return nil, fmt.Errorf("open the Windows Filtering Platform (needs administrator rights, and the Base Filtering Engine service): %w", err)
 	}
-	fw := &firewall{sess: sess}
+	fw := &firewall{sess: sess, appID: appID}
 
 	if err := sess.AddSublayer(&wf.Sublayer{ID: firewallSublayer, Name: "Slipstream VPN", Weight: 0xffff}); err != nil {
 		_ = fw.Close()
@@ -62,14 +77,48 @@ func enableFirewall(tunnelLUID uint64, opts FirewallOptions) (*firewall, error) 
 			_ = fw.Close()
 			return nil, err
 		}
+		var ids []wf.RuleID
 		for _, wr := range rules {
 			if err := sess.AddRule(wr); err != nil {
 				_ = fw.Close()
 				return nil, fmt.Errorf("add the rule %q: %w", wr.Name, err)
 			}
+			ids = append(ids, wr.ID)
 		}
+		fw.added = append(fw.added, addedRule{rule: r, ids: ids})
 	}
 	return fw, nil
+}
+
+// setTunnelLUID moves the "permit the tunnel" rules to a new adapter. The new
+// permit is added before the old one is removed, so the traffic of the tunnel is
+// never cut and the blocks of the session are never lifted in between: a
+// reconnect of a held tunnel goes through here.
+func (f *firewall) setTunnelLUID(tunnelLUID uint64) error {
+	for i := range f.added {
+		if !f.added[i].rule.Tunnel {
+			continue
+		}
+		rules, err := toWFRules(f.added[i].rule, tunnelLUID, f.appID)
+		if err != nil {
+			return err
+		}
+		var ids []wf.RuleID
+		for _, wr := range rules {
+			if err := f.sess.AddRule(wr); err != nil {
+				for _, id := range ids {
+					_ = f.sess.DeleteRule(id)
+				}
+				return fmt.Errorf("move the tunnel permit to the new adapter: %w", err)
+			}
+			ids = append(ids, wr.ID)
+		}
+		for _, id := range f.added[i].ids {
+			_ = f.sess.DeleteRule(id)
+		}
+		f.added[i].ids = ids
+	}
+	return nil
 }
 
 // Close removes every rule: closing the dynamic session does it.
@@ -79,6 +128,7 @@ func (f *firewall) Close() error {
 	}
 	err := f.sess.Close()
 	f.sess = nil
+	f.added = nil
 	return err
 }
 

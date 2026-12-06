@@ -75,12 +75,14 @@ func (e *fakeEngine) calls() (start, stop int) {
 
 // fakeTun stands in for the Windows TUN backend.
 type fakeTun struct {
-	mu         sync.Mutex
-	startErr   error
-	startCalls int
-	stopCalls  int
-	gotOpts    TunOptions
-	gotConfig  string
+	mu           sync.Mutex
+	startErr     error
+	startCalls   int
+	stopCalls    int
+	restartErr   error
+	restartCalls int
+	gotOpts      TunOptions
+	gotConfig    string
 }
 
 func (t *fakeTun) Start(configJson, assetDir string, opts TunOptions) error {
@@ -89,6 +91,14 @@ func (t *fakeTun) Start(configJson, assetDir string, opts TunOptions) error {
 	t.startCalls++
 	t.gotOpts, t.gotConfig = opts, configJson
 	return t.startErr
+}
+
+func (t *fakeTun) Restart(configJson, assetDir string, opts TunOptions) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.restartCalls++
+	t.gotOpts, t.gotConfig = opts, configJson
+	return t.restartErr
 }
 
 func (t *fakeTun) Stop() error {
@@ -102,6 +112,18 @@ func (t *fakeTun) calls() (start, stop int) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return t.startCalls, t.stopCalls
+}
+
+func (t *fakeTun) restarts() int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.restartCalls
+}
+
+func (t *fakeTun) setRestartErr(err error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.restartErr = err
 }
 
 // fakeClock is a clock the test moves by hand.

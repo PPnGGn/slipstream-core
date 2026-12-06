@@ -7,10 +7,25 @@ import (
 	"time"
 )
 
-func newTestController(e Engine, tun Tun) (*Controller, *fakeClock) {
+func newTestController(e Engine, tun Tun, opts ...Option) (*Controller, *fakeClock) {
 	clock := newFakeClock()
-	c := NewController(e, tun, `C:\assets`, WithClock(clock.Now), WithTrafficInterval(5*time.Millisecond))
+	all := append([]Option{WithClock(clock.Now), WithTrafficInterval(5 * time.Millisecond)}, opts...)
+	c := NewController(e, tun, `C:\assets`, all...)
 	return c, clock
+}
+
+// waitForState waits until the controller settles in want, failing a test that
+// waits too long.
+func waitForState(t *testing.T, c *Controller, want string) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if c.Status().State == want {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("state = %q, want %q", c.Status().State, want)
 }
 
 func TestControllerStartsSystemProxy(t *testing.T) {
@@ -272,10 +287,12 @@ func TestControllerPublishesTrafficOnlyWhileConnected(t *testing.T) {
 }
 
 // With the kill switch on, a tunnel that died under the session leaves the
-// traffic blocked until the user reconnects or disconnects.
+// traffic blocked while the controller tries to bring it back. A failing
+// reconnect keeps it blocked and does not tear the firewall down.
 func TestControllerTunnelLostWithKillSwitchBlocks(t *testing.T) {
-	tun := &fakeTun{}
-	c, _ := newTestController(newFakeEngine(), tun)
+	tun := &fakeTun{restartErr: errBoom}
+	c, _ := newTestController(newFakeEngine(), tun, WithReconnectBackoff(func(int) time.Duration { return time.Hour }))
+	t.Cleanup(func() { _ = c.Close() })
 	if _, err := c.Start(tunParams(true)); err != nil {
 		t.Fatal(err)
 	}
@@ -295,9 +312,6 @@ func TestControllerTunnelLostWithKillSwitchBlocks(t *testing.T) {
 	if lost.Data.(TunnelLostInfo).Reason != "the adapter went away" {
 		t.Errorf("tunnel_lost event = %+v", lost)
 	}
-	if _, err := c.Start(tunParams(true)); !errors.Is(err, ErrBusy) {
-		t.Errorf("Start while blocked = %v, want ErrBusy (disconnect first)", err)
-	}
 
 	if err := c.Stop(); err != nil {
 		t.Fatal(err)
@@ -307,6 +321,85 @@ func TestControllerTunnelLostWithKillSwitchBlocks(t *testing.T) {
 	}
 	if _, stop := tun.calls(); stop != 1 {
 		t.Errorf("the tunnel was stopped %d times", stop)
+	}
+}
+
+// A lost tunnel with the kill switch comes back by itself, and the firewall is
+// never taken down: Stop is the only thing that ends the session.
+func TestControllerReconnectsAfterTunnelLossWithKillSwitch(t *testing.T) {
+	tun := &fakeTun{}
+	c, _ := newTestController(newFakeEngine(), tun, WithReconnectBackoff(func(int) time.Duration { return time.Millisecond }))
+	t.Cleanup(func() { _ = c.Close() })
+	if _, err := c.Start(tunParams(true)); err != nil {
+		t.Fatal(err)
+	}
+
+	c.OnTunnelLost("gone")
+	waitForState(t, c, StateConnected)
+
+	if _, stop := tun.calls(); stop != 0 {
+		t.Error("the reconnect closed the firewall: Stop was called")
+	}
+	if n := tun.restarts(); n == 0 {
+		t.Error("the tunnel was not restarted")
+	}
+	if got := c.Status(); got.State != StateConnected || got.Error != "" {
+		t.Errorf("status = %+v, want connected with no error", got)
+	}
+}
+
+// Start while blocked reconnects in place: it must not Stop the held session
+// first, or the traffic would go out with the real address in between.
+func TestControllerStartFromBlockedReconnectsWithoutStopping(t *testing.T) {
+	tun := &fakeTun{restartErr: errBoom}
+	c, _ := newTestController(newFakeEngine(), tun, WithReconnectBackoff(func(int) time.Duration { return time.Hour }))
+	t.Cleanup(func() { _ = c.Close() })
+	if _, err := c.Start(tunParams(true)); err != nil {
+		t.Fatal(err)
+	}
+	c.OnTunnelLost("gone")
+	waitForState(t, c, StateBlocked)
+
+	tun.setRestartErr(nil)
+	if _, err := c.Start(tunParams(true)); err != nil {
+		t.Fatalf("Start while blocked: %v", err)
+	}
+	if got := c.Status().State; got != StateConnected {
+		t.Errorf("state = %q, want connected", got)
+	}
+	if _, stop := tun.calls(); stop != 0 {
+		t.Error("Start while blocked took the firewall down with Stop")
+	}
+	if n := tun.restarts(); n == 0 {
+		t.Error("Start while blocked did not restart the tunnel")
+	}
+}
+
+// Stop is the only thing that ends a held session, and it ends the reconnect
+// loop too.
+func TestControllerStopCancelsReconnect(t *testing.T) {
+	tun := &fakeTun{restartErr: errBoom}
+	c, _ := newTestController(newFakeEngine(), tun, WithReconnectBackoff(func(int) time.Duration { return time.Millisecond }))
+	if _, err := c.Start(tunParams(true)); err != nil {
+		t.Fatal(err)
+	}
+	c.OnTunnelLost("gone")
+	waitForState(t, c, StateBlocked)
+	time.Sleep(10 * time.Millisecond) // let a few attempts fail
+
+	if err := c.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	if got := c.Status().State; got != StateDisconnected {
+		t.Errorf("state after Stop = %q", got)
+	}
+	if _, stop := tun.calls(); stop != 1 {
+		t.Errorf("the tunnel was stopped %d times", stop)
+	}
+	before := tun.restarts()
+	time.Sleep(20 * time.Millisecond)
+	if after := tun.restarts(); after != before {
+		t.Errorf("the reconnect kept trying after Stop: %d -> %d", before, after)
 	}
 }
 

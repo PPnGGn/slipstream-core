@@ -109,6 +109,54 @@ func (b *tunBackend) Start(configJson, assetDir string, opts TunOptions) error {
 	return nil
 }
 
+// Restart brings the tunnel up again after it was lost, keeping the firewall
+// and the egress of the held session: the traffic stays blocked while there is
+// no tunnel. The core is stopped first, the adapter is made anew, the core
+// starts on it, the tunnel permit moves to the new adapter and the routes come
+// last. A failure at any step leaves the firewall up, so the traffic stays
+// blocked rather than going out with the real address.
+func (b *tunBackend) Restart(configJson, assetDir string, opts TunOptions) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.eg == nil || b.fw == nil {
+		return errors.New("no tunnel to restart")
+	}
+
+	network, err := slipcore.NewTunnelNetwork()
+	if err != nil {
+		return err
+	}
+	plan, err := planTunnel(network, opts)
+	if err != nil {
+		return err
+	}
+
+	// The core only: the firewall stays, so the traffic is held while nothing
+	// reads the adapter.
+	if err := slipcore.Stop(); err != nil {
+		slipcore.LogError("restart: stopping the core of the lost tunnel: "+err.Error(), "service")
+	}
+	dev, luid, err := openAdapter(plan)
+	if err != nil {
+		return err
+	}
+	b.eg.setOurLUID(uint64(luid))
+	if err := slipcore.StartDevice(configJson, dev, assetDir); err != nil {
+		return err
+	}
+	if err := b.fw.setTunnelLUID(uint64(luid)); err != nil {
+		_ = slipcore.Stop()
+		return err
+	}
+	if err := addRoutes(luid, plan); err != nil {
+		_ = slipcore.Stop()
+		return err
+	}
+
+	slipcore.LogInfo(fmt.Sprintf("tunnel is back: adapter %s, %s, DNS %v", adapterName, plan.Addr4, plan.DNS4), "service")
+	return nil
+}
+
 // Stop takes the tunnel down. Stopping the core closes the adapter, and an
 // adapter that is gone takes its address, its DNS and its routes with it: there
 // is nothing to undo one by one, and a service that dies leaves nothing behind
