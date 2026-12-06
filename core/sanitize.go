@@ -332,6 +332,222 @@ func dropRoutingHazards(cfg map[string]any) {
 	})
 }
 
+// forceProxyOptIn reads the top-level opt-in of the provider config, which the
+// app sets when the user asks that nothing but the proxy carries the traffic.
+// It is read before keepAllowedBlocks removes the key, and it is removed from
+// what reaches xray either way. A value that is neither true nor false is an
+// error: reading it as off would leave the leak the user asked to close.
+func forceProxyOptIn(cfg map[string]any) (bool, error) {
+	raw, ok := getFold(cfg, "forceProxy")
+	if !ok || raw == nil {
+		return false, nil
+	}
+	on, ok := raw.(bool)
+	if !ok {
+		return false, fmt.Errorf("harden config: forceProxy is %v, not true or false", raw)
+	}
+	return on, nil
+}
+
+// forceRoutingThroughProxy makes every route of a config that opted in leave
+// through its proxy outbound.
+//
+// The core cannot tell a rule the provider wrote from one the app added: RU
+// bypass, LAN bypass and custom rules are "direct" rules in the same list (see
+// README). The opt-in is the user saying they trust none of them, so every rule
+// that names a direct outbound is sent to the proxy, a balancer that could
+// select one is replaced, and the proxy moves to the front: xray sends what no
+// rule matched to the first outbound, and that must not be a direct one.
+// Rules to the blackhole or to the DNS outbound stay: they do not send anything
+// out with the real address.
+//
+// A config with no proxy outbound is refused: a start that cannot keep the
+// traffic in the tunnel must not look like one that does.
+func forceRoutingThroughProxy(cfg map[string]any) error {
+	rawOutbounds, _ := getFold(cfg, "outbounds")
+	outbounds, ok := rawOutbounds.([]any)
+	if !ok || len(outbounds) == 0 {
+		return fmt.Errorf("harden config: forceProxy is set but the config has no outbounds")
+	}
+
+	direct := map[string]bool{}
+	taken := map[string]bool{}
+	for _, raw := range outbounds {
+		o, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		tag, _ := stringFold(o, "tag")
+		if tag == "" {
+			continue
+		}
+		taken[tag] = true
+		if isDirectProtocol(o) {
+			direct[tag] = true
+		}
+	}
+
+	proxy, proxyAt := pickProxyOutbound(outbounds)
+	if proxy == nil {
+		return fmt.Errorf("harden config: forceProxy is set but the config has no outbound to proxy through")
+	}
+	proxyTag, _ := stringFold(proxy, "tag")
+	if proxyTag == "" {
+		// A rule can only name an outbound by its tag. The proxy stays the
+		// default route even untagged, but the rewritten rules need a name.
+		proxyTag = OutboundTag
+		for n := 2; taken[proxyTag]; n++ {
+			proxyTag = fmt.Sprintf("%s-%d", OutboundTag, n)
+		}
+		proxy["tag"] = proxyTag
+		taken[proxyTag] = true
+	}
+
+	if proxyAt != 0 {
+		copy(outbounds[1:proxyAt+1], outbounds[:proxyAt])
+		outbounds[0] = proxy
+	}
+
+	rawRouting, _ := getFold(cfg, "routing")
+	routing, ok := rawRouting.(map[string]any)
+	if !ok {
+		return nil
+	}
+	rawRules, _ := getFold(routing, "rules")
+	rules, ok := rawRules.([]any)
+	if !ok {
+		return nil
+	}
+	for _, raw := range rules {
+		rule, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		if tag, ok := stringFold(rule, "outboundTag"); ok && direct[tag] && tag != proxyTag {
+			deleteKey(rule, "outboundTag")
+			rule["outboundTag"] = proxyTag
+		}
+		if tag, ok := stringFold(rule, "balancerTag"); ok && balancerReachesDirect(routing, tag, direct) {
+			deleteKey(rule, "balancerTag")
+			deleteKey(rule, "outboundTag")
+			rule["outboundTag"] = proxyTag
+		}
+	}
+	return nil
+}
+
+// stringFold reads the string stored in m under name, ignoring the case of the
+// key as every reading of a provider key does.
+func stringFold(m map[string]any, name string) (string, bool) {
+	raw, ok := getFold(m, name)
+	if !ok {
+		return "", false
+	}
+	s, ok := raw.(string)
+	return s, ok
+}
+
+// isDirectProtocol reports whether an outbound dials the destination itself,
+// so the traffic leaves with the address of the PC.
+func isDirectProtocol(outbound map[string]any) bool {
+	proto, _ := stringFold(outbound, "protocol")
+	switch strings.ToLower(proto) {
+	case "freedom", "direct":
+		return true
+	}
+	return false
+}
+
+// isProxyProtocol reports whether an outbound carries the traffic somewhere
+// else, as opposed to a direct, blackhole or DNS one.
+func isProxyProtocol(outbound map[string]any) bool {
+	proto, _ := stringFold(outbound, "protocol")
+	switch strings.ToLower(proto) {
+	case "", "freedom", "direct", "blackhole", "block", "dns":
+		return false
+	}
+	return true
+}
+
+// pickProxyOutbound chooses the outbound the opt-in sends everything through:
+// the first outbound when it is a proxy (where xray sends unmatched traffic
+// anyway), otherwise the one tagged "proxy", otherwise the first proxy.
+func pickProxyOutbound(outbounds []any) (map[string]any, int) {
+	if first, ok := outbounds[0].(map[string]any); ok && isProxyProtocol(first) {
+		return first, 0
+	}
+	for i, raw := range outbounds {
+		o, ok := raw.(map[string]any)
+		if !ok || !isProxyProtocol(o) {
+			continue
+		}
+		if tag, _ := stringFold(o, "tag"); tag == OutboundTag {
+			return o, i
+		}
+	}
+	for i, raw := range outbounds {
+		if o, ok := raw.(map[string]any); ok && isProxyProtocol(o) {
+			return o, i
+		}
+	}
+	return nil, 0
+}
+
+// balancerReachesDirect reports whether the balancer with the given tag could
+// send traffic to a direct outbound, by a selector (a prefix match, as xray
+// selects) or by its fallback.
+func balancerReachesDirect(routing map[string]any, tag string, direct map[string]bool) bool {
+	rawBalancers, _ := getFold(routing, "balancers")
+	balancers, ok := rawBalancers.([]any)
+	if !ok {
+		return false
+	}
+	for _, raw := range balancers {
+		b, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		if t, _ := stringFold(b, "tag"); t != tag {
+			continue
+		}
+		if fallback, ok := stringFold(b, "fallbackTag"); ok && direct[fallback] {
+			return true
+		}
+		for _, selector := range selectorList(b) {
+			for d := range direct {
+				if strings.HasPrefix(d, selector) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	// No such balancer: xray fails to route such a rule, it cannot reach direct.
+	return false
+}
+
+// selectorList reads a balancer selector, which xray accepts as a list or as
+// one comma-separated string.
+func selectorList(balancer map[string]any) []string {
+	raw, ok := getFold(balancer, "selector")
+	if !ok {
+		return nil
+	}
+	switch v := raw.(type) {
+	case string:
+		return strings.Split(v, ",")
+	case []any:
+		out := make([]string, 0, len(v))
+		for _, item := range v {
+			if s, ok := item.(string); ok {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+	return nil
+}
+
 // dropDNSHazards removes dns.script (provider Lua execution on every lookup)
 // and dns.useSystemHosts (reading the device's /etc/hosts file from disk).
 func dropDNSHazards(cfg map[string]any) {

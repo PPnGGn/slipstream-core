@@ -120,9 +120,11 @@ func localInbounds(p proxyParams) []any {
 // listed in allowedBlocks is removed, and so are the reverse and redirect
 // settings of outbounds, local TLS file paths, low-level socket overrides, and
 // the router port mapping of finalmask. The traffic counters are switched on
-// (ensureTrafficCounters). Everything else (outbounds, routing, dns, policy and
-// the fields inside them) is passed through untouched. verbose (debug builds
-// only, see SetVerboseLogs) keeps xray chatty instead.
+// (ensureTrafficCounters). A config that opts in with a top-level forceProxy of
+// true has every direct route sent through its proxy (forceRoutingThroughProxy).
+// Everything else (outbounds, routing, dns, policy and the fields inside them)
+// is passed through untouched. verbose (debug builds only, see SetVerboseLogs)
+// keeps xray chatty instead.
 func hardenConfig(configJson string, p proxyParams, verbose bool) (string, error) {
 	// A map keeps fields we know nothing about, unlike a typed struct which
 	// would silently drop them on the way back.
@@ -137,6 +139,10 @@ func hardenConfig(configJson string, p proxyParams, verbose bool) (string, error
 	}
 
 	dedupeFoldedKeys(cfg)
+	forceProxy, err := forceProxyOptIn(cfg)
+	if err != nil {
+		return "", err
+	}
 	keepAllowedBlocks(cfg)
 	if err := validateOutbounds(cfg); err != nil {
 		return "", err
@@ -147,6 +153,11 @@ func hardenConfig(configJson string, p proxyParams, verbose bool) (string, error
 	dropOutboundSocketOverrides(cfg)
 	dropFinalmaskPortMapping(cfg)
 	dropRoutingHazards(cfg)
+	if forceProxy {
+		if err := forceRoutingThroughProxy(cfg); err != nil {
+			return "", err
+		}
+	}
 	dropDNSHazards(cfg)
 	ensureTrafficCounters(cfg)
 

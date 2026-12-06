@@ -150,6 +150,12 @@ and the provider is the one who carries the traffic anyway. DNS servers and poli
 What the core takes away is what would reach the phone or its network rather than the traffic: listeners, files,
 the environment, the router.
 
+When the user does not want that, the app puts a top-level `"forceProxy": true` in the config before handing it
+over. `hardenConfig` then sends every rule that names a direct (`freedom`) outbound, and every balancer that
+could select one, to the proxy outbound, makes the proxy the first outbound (the default route), and refuses the
+config when it has no proxy at all. The opt-in is off by default and overrides the bypass rules too: the core
+cannot tell them from the provider's.
+
 ## Dependencies
 
 xray-core and tun2socks are pinned to commits (pseudo-versions in `go.mod`), because the releases lag behind what
