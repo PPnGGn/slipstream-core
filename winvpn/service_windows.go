@@ -150,5 +150,15 @@ func Uninstall() error {
 			time.Sleep(250 * time.Millisecond)
 		}
 	}
-	return s.Delete()
+	// The guard and the kept session of a service that did not stop cleanly
+	// would outlive the service, and the traffic would stay blocked with nothing
+	// left to restore it. An uninstall is the user saying no.
+	releaseErr := ReleaseKillSwitch(DefaultPaths())
+	if err := s.Delete(); err != nil {
+		return err
+	}
+	if releaseErr != nil {
+		return fmt.Errorf("the service is removed, but the kill switch guard could not be: run `release` as administrator (%w)", releaseErr)
+	}
+	return nil
 }

@@ -249,6 +249,209 @@ func TestControllerFailedTunStartIsAnError(t *testing.T) {
 	}
 }
 
+// A tunnel that failed to start may have put the guard into the system. Stop is
+// the only thing that takes it down, and it works without a running session.
+func TestControllerStopAfterFailedTunStartReleasesTheGuard(t *testing.T) {
+	tun := &fakeTun{startErr: errBoom}
+	c, _ := newTestController(newFakeEngine(), tun)
+	if _, err := c.Start(tunParams(true)); err == nil {
+		t.Fatal("Start succeeded")
+	}
+	if err := c.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	if _, stop := tun.calls(); stop != 1 {
+		t.Errorf("the guard was released %d times, want once", stop)
+	}
+}
+
+// The System Proxy mode is not protected by the guard. Starting it after a
+// tunnel that failed must take that tunnel down first, or the proxy would run
+// under a block meant for the tunnel.
+func TestControllerProxyStartTakesAFailedTunnelDown(t *testing.T) {
+	tun := &fakeTun{startErr: errBoom}
+	c, _ := newTestController(newFakeEngine(), tun)
+	t.Cleanup(func() { _ = c.Close() })
+	if _, err := c.Start(tunParams(true)); err == nil {
+		t.Fatal("the tunnel started")
+	}
+	if _, err := c.Start(sysproxyParams()); err != nil {
+		t.Fatalf("Start in the proxy mode: %v", err)
+	}
+	if _, stop := tun.calls(); stop != 1 {
+		t.Errorf("the failed tunnel was stopped %d times, want once", stop)
+	}
+	if got := c.Status(); got.State != StateConnected || got.Mode != ModeSystemProxy {
+		t.Errorf("status = %+v", got)
+	}
+}
+
+// A protected tunnel leaves its request on disk, so a service that dies and is
+// started again can bring the tunnel back without the app. A stop is the user
+// saying no: the file goes.
+func TestControllerKeepsAProtectedSession(t *testing.T) {
+	tun, store := &fakeTun{}, &fakeStore{}
+	c, _ := newTestController(newFakeEngine(), tun, WithSessionStore(store))
+	if _, err := c.Start(tunParams(true)); err != nil {
+		t.Fatal(err)
+	}
+	if !store.kept() {
+		t.Fatal("the protected session was not kept")
+	}
+	store.mu.Lock()
+	saved := store.saved
+	store.mu.Unlock()
+	if saved.ConfigJSON != testConfig || saved.Mode != ModeTun || !saved.KillSwitchOn() || !saved.IPv6 || !saved.LanBypass || !saved.HijackDNS {
+		t.Errorf("kept %+v", saved)
+	}
+	if err := c.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	if store.kept() {
+		t.Error("the session is kept after Stop")
+	}
+}
+
+// Only a protected tunnel is worth restoring: without the kill switch there is
+// no guard that could hold the traffic, and the System Proxy mode has nothing
+// to restore.
+func TestControllerKeepsNoSessionItCannotProtect(t *testing.T) {
+	for name, params := range map[string]StartParams{
+		"no kill switch": tunParams(false),
+		"system proxy":   sysproxyParams(),
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := &fakeStore{}
+			c, _ := newTestController(newFakeEngine(), &fakeTun{}, WithSessionStore(store))
+			t.Cleanup(func() { _ = c.Close() })
+			if _, err := c.Start(params); err != nil {
+				t.Fatal(err)
+			}
+			if store.kept() {
+				t.Error("a session that cannot be protected was kept")
+			}
+		})
+	}
+}
+
+func TestControllerKeepsNoSessionAfterAFailedStart(t *testing.T) {
+	store := &fakeStore{}
+	c, _ := newTestController(newFakeEngine(), &fakeTun{startErr: errBoom}, WithSessionStore(store))
+	if _, err := c.Start(tunParams(true)); err == nil {
+		t.Fatal("Start succeeded")
+	}
+	if store.kept() {
+		t.Error("a session that never came up was kept")
+	}
+}
+
+// A service that starts with a kept session brings it back on its own, before
+// the app says anything.
+func TestControllerRestoresAKeptSession(t *testing.T) {
+	tun, store := &fakeTun{}, &fakeStore{}
+	store.put(tunParams(true))
+	c, _ := newTestController(newFakeEngine(), tun, WithSessionStore(store))
+	t.Cleanup(func() { _ = c.Close() })
+
+	restored, err := c.RestoreSession()
+	if err != nil {
+		t.Fatalf("RestoreSession: %v", err)
+	}
+	if !restored {
+		t.Fatal("RestoreSession found nothing")
+	}
+	if got := c.Status(); got.State != StateConnected || got.Mode != ModeTun {
+		t.Errorf("status = %+v, want a connected tunnel", got)
+	}
+	if start, _ := tun.calls(); start != 1 {
+		t.Errorf("the tunnel was started %d times", start)
+	}
+	if !tun.gotOpts.KillSwitch {
+		t.Error("the restored tunnel has no kill switch")
+	}
+}
+
+func TestControllerRestoreWithoutASessionDoesNothing(t *testing.T) {
+	tun := &fakeTun{}
+	c, _ := newTestController(newFakeEngine(), tun, WithSessionStore(&fakeStore{}))
+	t.Cleanup(func() { _ = c.Close() })
+
+	restored, err := c.RestoreSession()
+	if restored || err != nil {
+		t.Errorf("RestoreSession = %v, %v; want nothing", restored, err)
+	}
+	if start, _ := tun.calls(); start != 0 {
+		t.Error("a tunnel was started without a session")
+	}
+}
+
+// A kept session that cannot be brought back yet (the server is unreachable,
+// say) leaves the traffic blocked and is retried: the guard of the dead session
+// is still in the system, so there is no leak while the retries fail.
+func TestControllerFailedRestoreStaysBlockedAndKeepsTrying(t *testing.T) {
+	tun, store := &fakeTun{startErr: errBoom, restartErr: errBoom}, &fakeStore{}
+	store.put(tunParams(true))
+	c, _ := newTestController(newFakeEngine(), tun, WithSessionStore(store),
+		WithReconnectBackoff(func(int) time.Duration { return time.Millisecond }))
+	t.Cleanup(func() { _ = c.Close() })
+
+	restored, err := c.RestoreSession()
+	if !restored || err == nil {
+		t.Fatalf("RestoreSession = %v, %v; want the session and its error", restored, err)
+	}
+	if got := c.Status(); got.State != StateBlocked {
+		t.Errorf("state = %q, want blocked", got.State)
+	}
+	if _, stop := tun.calls(); stop != 0 {
+		t.Error("a failed restore took the guard down")
+	}
+
+	tun.setRestartErr(nil)
+	waitForState(t, c, StateConnected)
+}
+
+// Stop is the way out of a session that could not be restored: it takes the
+// guard down (the backend's Stop does) and forgets the kept session.
+func TestControllerStopAfterFailedRestoreReleases(t *testing.T) {
+	tun, store := &fakeTun{startErr: errBoom, restartErr: errBoom}, &fakeStore{}
+	store.put(tunParams(true))
+	c, _ := newTestController(newFakeEngine(), tun, WithSessionStore(store),
+		WithReconnectBackoff(func(int) time.Duration { return time.Hour }))
+	if _, err := c.RestoreSession(); err == nil {
+		t.Fatal("RestoreSession succeeded")
+	}
+	waitForState(t, c, StateBlocked)
+
+	if err := c.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	if got := c.Status().State; got != StateDisconnected {
+		t.Errorf("state after Stop = %q", got)
+	}
+	if _, stop := tun.calls(); stop != 1 {
+		t.Errorf("the guard was released %d times, want once", stop)
+	}
+	if store.kept() {
+		t.Error("the session is still kept after Stop")
+	}
+}
+
+// A kept session that cannot be read must not leave the PC cut off with no way
+// back: the service lets the guard go and says what was wrong.
+func TestControllerUnreadableSessionReleasesTheGuard(t *testing.T) {
+	tun, store := &fakeTun{}, &fakeStore{loadErr: errBoom}
+	c, _ := newTestController(newFakeEngine(), tun, WithSessionStore(store))
+	t.Cleanup(func() { _ = c.Close() })
+
+	restored, err := c.RestoreSession()
+	if restored || err == nil {
+		t.Fatalf("RestoreSession = %v, %v; want the error", restored, err)
+	}
+	if _, stop := tun.calls(); stop == 0 {
+		t.Error("the guard of an unreadable session stays up")
+	}
+}
+
 func TestControllerPublishesTrafficOnlyWhileConnected(t *testing.T) {
 	engine := newFakeEngine()
 	engine.up, engine.down, engine.mem = 100, 200, 4096

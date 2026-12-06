@@ -23,6 +23,9 @@ type Controller struct {
 	assetDir     string
 	now          func() time.Time
 	trafficEvery time.Duration
+	// store keeps the request of a protected tunnel across the death of the
+	// service; nil means nothing is kept.
+	store SessionStore
 
 	// opMu serializes the operations that change the session (Start, Stop, the
 	// reaction to a lost tunnel): each takes seconds, and two must never run in
@@ -30,10 +33,15 @@ type Controller struct {
 	opMu sync.Mutex
 
 	// mu guards the fields below. It is taken before subMu, never after.
-	mu          sync.Mutex
-	status      StatusInfo
-	active      bool // the engine or the backend is up and has to be stopped
-	killSwitch  bool
+	mu         sync.Mutex
+	status     StatusInfo
+	active     bool // the engine or the backend is up and has to be stopped
+	killSwitch bool
+	// tunCalled says the TUN backend was asked to start and has not been
+	// stopped since. It stays true when that start failed: the backend may have
+	// put the persistent guard into the system before the step that failed, and
+	// only Stop can take it down.
+	tunCalled   bool
 	trafficStop chan struct{}
 	trafficWG   sync.WaitGroup
 	// tunnelLostAgain says that the tunnel a reconnect just built died before
@@ -72,6 +80,13 @@ func WithTrafficInterval(d time.Duration) Option { return func(c *Controller) { 
 // back. The tests make it short.
 func WithReconnectBackoff(f func(attempt int) time.Duration) Option {
 	return func(c *Controller) { c.reconnectEvery = f }
+}
+
+// WithSessionStore gives the controller the place where a protected tunnel is
+// kept across the death of the service. Without one nothing is kept and nothing
+// is restored.
+func WithSessionStore(store SessionStore) Option {
+	return func(c *Controller) { c.store = store }
 }
 
 // defaultReconnectBackoff waits a second, then doubles, up to half a minute.
@@ -150,7 +165,7 @@ func (c *Controller) Start(p StartParams) (string, error) {
 	defer c.opMu.Unlock()
 
 	c.mu.Lock()
-	state, wasActive := c.status.State, c.active
+	state, wasActive, tunCalled := c.status.State, c.active, c.tunCalled
 	c.mu.Unlock()
 	switch state {
 	case StateConnecting, StateConnected, StateDisconnecting:
@@ -164,12 +179,36 @@ func (c *Controller) Start(p StartParams) (string, error) {
 
 	killSwitch := p.KillSwitchOn()
 	opts := TunOptions{KillSwitch: killSwitch, IPv6: p.IPv6, LanBypass: p.LanBypass, HijackDNS: p.HijackDNS}
+	// Keep the request before the attempt: a restore that fails needs it to try
+	// again, and the backend may hold a guard from an earlier session.
+	c.mu.Lock()
+	c.lastStart, c.lastOpts = p, opts
+	if p.Mode == ModeTun {
+		c.tunCalled = true
+	}
+	c.mu.Unlock()
+
+	// The tunnel of a start that failed may have put the guard into the system.
+	// The proxy mode is not protected by it, and must not start under it: take
+	// the tunnel down first.
+	if p.Mode != ModeTun && tunCalled {
+		if err := c.tun.Stop(); err != nil {
+			c.setStatus(StatusInfo{State: StateError, Mode: p.Mode, Error: err.Error()})
+			return "", err
+		}
+		c.mu.Lock()
+		c.tunCalled = false
+		c.mu.Unlock()
+	}
+
 	var addr string
 	var err error
 	switch {
 	case p.Mode != ModeTun:
 		addr, err = c.engine.StartProxy(p.ConfigJSON, c.assetDir)
-	case wasActive:
+	case tunCalled:
+		// The backend may still hold the guard of the session this start
+		// replaces: reconnect in place instead of taking it down first.
 		err = c.tun.Restart(p.ConfigJSON, c.assetDir, opts)
 	default:
 		err = c.tun.Start(p.ConfigJSON, c.assetDir, opts)
@@ -182,11 +221,75 @@ func (c *Controller) Start(p StartParams) (string, error) {
 	c.mu.Lock()
 	c.active = true
 	c.killSwitch = killSwitch
-	c.lastStart, c.lastOpts = p, opts
 	c.mu.Unlock()
 	c.setStatus(StatusInfo{State: StateConnected, Mode: p.Mode, ListenAddr: addr, ConnectedAtEpochMs: c.now().UnixMilli()})
 	c.startTraffic()
+
+	// A protected tunnel is kept so a later start of the service can bring it
+	// back without the app. A failure to keep it does not take the tunnel down:
+	// it is up, and the guard still holds the traffic if the service dies.
+	if p.Mode == ModeTun && killSwitch && c.store != nil {
+		if err := c.store.Save(p); err != nil {
+			c.OnLog("warning", "cannot keep the session for a restore after a crash: "+err.Error(), "winvpn")
+		}
+	}
 	return addr, nil
+}
+
+// RestoreSession brings back the protected tunnel kept by a service that died,
+// if there is one. It is meant for the start of the service, before the app
+// connects: the guard of the dead session is still in the system, so bringing
+// the tunnel up under it does not leak.
+//
+// A kept session that cannot come back yet leaves the state "blocked" and is
+// retried in the background; Stop is the way out. A kept file that cannot be
+// read is not guessed at: the guard is released, or the PC would stay cut off
+// with nothing to restore it, and the error comes back.
+func (c *Controller) RestoreSession() (bool, error) {
+	if c.store == nil {
+		return false, nil
+	}
+	if c.tun == nil {
+		return false, fmt.Errorf("%w: the tun mode is not available in this service", ErrNotSupported)
+	}
+	p, ok, err := c.store.Load()
+	if err != nil {
+		if stopErr := c.releaseHeldGuard(); stopErr != nil {
+			c.OnLog("warning", "cannot release the guard after an unreadable session: "+stopErr.Error(), "winvpn")
+		}
+		return false, err
+	}
+	if !ok {
+		return false, nil
+	}
+	if _, err := c.Start(p); err != nil {
+		c.opMu.Lock()
+		defer c.opMu.Unlock()
+		c.mu.Lock()
+		c.killSwitch = p.KillSwitchOn()
+		c.mu.Unlock()
+		c.setStatus(StatusInfo{State: StateBlocked, Mode: ModeTun, Error: err.Error()})
+		c.startReconnect()
+		return true, err
+	}
+	return true, nil
+}
+
+// releaseHeldGuard takes down the guard a dead session left, when there is no
+// session to restore under it. It is the way out of a kept file that cannot be
+// read: nothing on disk says which tunnel it was, so keeping the PC cut off
+// would help nobody.
+func (c *Controller) releaseHeldGuard() error {
+	if c.tun == nil {
+		return nil
+	}
+	c.opMu.Lock()
+	defer c.opMu.Unlock()
+	c.mu.Lock()
+	c.status.Mode = ModeTun
+	c.tunCalled = true
+	c.mu.Unlock()
+	return c.stopLocked("")
 }
 
 // Stop ends the session, whatever state it is in. It is safe to call at any
@@ -204,14 +307,22 @@ func (c *Controller) Stop() error {
 // app can tell the user, instead of "disconnected".
 func (c *Controller) stopLocked(lossReason string) error {
 	c.mu.Lock()
-	active, mode := c.active, c.status.Mode
+	active, mode, tunCalled := c.active, c.status.Mode, c.tunCalled
 	state := c.status.State
 	c.active = false
 	c.mu.Unlock()
 
-	if !active {
+	// The backend is asked to stop when it is up, and also when a TUN start
+	// failed after it had put the guard into the system: Stop is the only thing
+	// that takes the guard down. tunCalled outranks the mode, because a failed
+	// tunnel may have left the guard behind whatever the current state says.
+	tunHeld := tunCalled || (active && mode == ModeTun)
+	if !active && !tunHeld {
 		if state != StateDisconnected {
 			c.setStatus(StatusInfo{State: StateDisconnected})
+		}
+		if c.store != nil {
+			_ = c.store.Clear()
 		}
 		return nil
 	}
@@ -220,10 +331,13 @@ func (c *Controller) stopLocked(lossReason string) error {
 	c.stopTraffic()
 
 	var err error
-	if mode == ModeTun {
-		err = c.tun.Stop()
-	} else {
+	if active && mode != ModeTun {
 		err = c.engine.Stop()
+	}
+	if tunHeld {
+		if terr := c.tun.Stop(); err == nil {
+			err = terr
+		}
 	}
 	switch {
 	case err != nil:
@@ -232,6 +346,21 @@ func (c *Controller) stopLocked(lossReason string) error {
 		c.setStatus(StatusInfo{State: StateError, Mode: mode, Error: lossReason})
 	default:
 		c.setStatus(StatusInfo{State: StateDisconnected})
+	}
+	if err == nil {
+		if tunHeld {
+			c.mu.Lock()
+			c.tunCalled = false
+			c.mu.Unlock()
+		}
+		// The user said no: where the tunnel is gone, the kept session goes too,
+		// or a later start of the service would bring back a session nobody
+		// asked for. If the stop failed, it stays: the next start can retry.
+		if c.store != nil {
+			if cerr := c.store.Clear(); cerr != nil {
+				c.OnLog("warning", "cannot forget the session: "+cerr.Error(), "winvpn")
+			}
+		}
 	}
 	return err
 }
@@ -343,7 +472,9 @@ func (c *Controller) reconnectLoop(cancel <-chan struct{}) {
 		default:
 		}
 		c.mu.Lock()
-		held := c.active && c.status.State == StateBlocked && c.status.Mode == ModeTun
+		// Not c.active: a session that could not be restored yet is held by the
+		// guard of the dead one, and has to be tried just the same.
+		held := c.status.State == StateBlocked && c.status.Mode == ModeTun
 		params, opts := c.lastStart, c.lastOpts
 		c.mu.Unlock()
 		if !held {

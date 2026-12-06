@@ -39,6 +39,8 @@ func platformCommand(args []string, stdout, stderr io.Writer, stop <-chan struct
 		return cmdInstall(args[1:], stdout, stderr), true
 	case "uninstall":
 		return cmdUninstall(stdout, stderr), true
+	case "release":
+		return cmdRelease(args[1:], stdout, stderr), true
 	case "ctl":
 		return cmdCtl(args[1:], stdout, stderr, stop), true
 	}
@@ -132,6 +134,32 @@ func cmdUninstall(stdout, stderr io.Writer) int {
 		return 1
 	}
 	fmt.Fprintf(stdout, "removed %s\n", winvpn.ServiceName)
+	return 0
+}
+
+// cmdRelease is the emergency way out of the persistent kill switch guard: for a
+// PC whose service cannot start and whose traffic stays blocked. It needs
+// administrator rights.
+func cmdRelease(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("release", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.Usage = func() { fmt.Fprint(stderr, usageText) }
+	data := fs.String("data", "", "folder for the files of the service (default %ProgramData%\\Slipstream)")
+	if err := fs.Parse(args); err != nil {
+		if err == flag.ErrHelp {
+			return 0
+		}
+		return 2
+	}
+	paths := winvpn.DefaultPaths()
+	if *data != "" {
+		paths = winvpn.PathsUnder(*data)
+	}
+	if err := winvpn.ReleaseKillSwitch(paths); err != nil {
+		fmt.Fprintf(stderr, "release: %v\n", err)
+		return 1
+	}
+	fmt.Fprintln(stdout, "the kill switch guard and the kept session are gone")
 	return 0
 }
 

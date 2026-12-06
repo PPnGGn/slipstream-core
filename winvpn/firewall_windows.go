@@ -132,11 +132,24 @@ func (f *firewall) Close() error {
 	return err
 }
 
-// toWFRules turns one rule of the plan into the rules of the library: one for
-// each layer it is in. A layer is where in the path of a connection a rule runs;
-// "ALE auth connect" is the moment a program connects (or sends its first packet
-// of a flow), with the program and the user known.
+// toWFRules turns one rule of the plan into the rules of the library with ids
+// made now, which is what a dynamic session needs: nothing will look them up
+// again.
 func toWFRules(r fwRule, tunnelLUID uint64, appID string) ([]*wf.Rule, error) {
+	return toWFRulesWithID(r, tunnelLUID, appID, func() (wf.RuleID, error) {
+		id, err := windows.GenerateGUID()
+		return wf.RuleID(id), err
+	})
+}
+
+// toWFRulesWithID is toWFRules with a source of ids. The persistent guard needs
+// fixed ones: a start after a crash must meet the rules that are already in the
+// system, not add a second set beside them.
+//
+// A layer is where in the path of a connection a rule runs; "ALE auth connect"
+// is the moment a program connects (or sends its first packet of a flow), with
+// the program and the user known.
+func toWFRulesWithID(r fwRule, tunnelLUID uint64, appID string, nextID func() (wf.RuleID, error)) ([]*wf.Rule, error) {
 	var conds []*wf.Match
 	if r.OwnProcess {
 		conds = append(conds, &wf.Match{Field: wf.FieldALEAppID, Op: wf.MatchTypeEqual, Value: appID})
@@ -175,12 +188,12 @@ func toWFRules(r fwRule, tunnelLUID uint64, appID string) ([]*wf.Rule, error) {
 
 	var out []*wf.Rule
 	for _, layer := range layers {
-		id, err := windows.GenerateGUID()
+		id, err := nextID()
 		if err != nil {
 			return nil, fmt.Errorf("make a rule id: %w", err)
 		}
 		out = append(out, &wf.Rule{
-			ID:         wf.RuleID(id),
+			ID:         id,
 			Name:       "Slipstream: " + r.Name,
 			Layer:      layer,
 			Sublayer:   firewallSublayer,

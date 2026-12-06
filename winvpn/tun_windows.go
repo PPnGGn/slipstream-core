@@ -40,6 +40,7 @@ type tunBackend struct {
 	mu sync.Mutex
 	eg *egress   // non-nil while the tunnel is up
 	fw *firewall // the rules of the tunnel, likewise
+	g  *guard    // the persistent guard, while the kill switch is on
 }
 
 // Start brings the tunnel up, in the order that matters:
@@ -50,15 +51,31 @@ type tunBackend struct {
 //  2. the adapter, with its address, DNS and metric;
 //  3. the core (xray, and the network stack on the adapter);
 //  4. the firewall rules (DNS guard, IPv6 block, LAN, kill switch);
-//  5. the routes: last, so that no traffic is sent into the adapter before
+//  5. the persistent guard, if the kill switch is on: from here a crash of the
+//     service leaves the traffic blocked instead of letting it out;
+//  6. the routes: last, so that no traffic is sent into the adapter before
 //     something reads it, and none before the rules are there.
 //
-// A failure at any step takes the earlier ones back.
+// A failure at any step takes the earlier ones back, except the guard: a guard
+// that was installed stays until Stop, so the PC is never let out while the
+// start is failing and the guard could have held it.
 func (b *tunBackend) Start(configJson, assetDir string, opts TunOptions) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	return b.startLocked(configJson, assetDir, opts)
+}
+
+func (b *tunBackend) startLocked(configJson, assetDir string, opts TunOptions) error {
 	if b.eg != nil {
 		return errors.New("the tunnel is already up")
+	}
+	if !opts.KillSwitch {
+		// A guard an earlier crash left would keep the PC cut off although this
+		// session does not ask for one. The user said no: it goes before the
+		// tunnel, not after.
+		if err := releaseGuard(); err != nil {
+			return fmt.Errorf("release the guard of an earlier session: %w", err)
+		}
 	}
 
 	network, err := slipcore.NewTunnelNetwork()
@@ -96,6 +113,19 @@ func (b *tunBackend) Start(configJson, assetDir string, opts TunOptions) error {
 		eg.Close()
 		return fmt.Errorf("the firewall rules of the tunnel: %w", err)
 	}
+	if opts.KillSwitch {
+		// The guard is placed before the routes, so that a crash at any moment
+		// from here on leaves the traffic blocked. A guard that is already there
+		// (the service died under a protected session) is adopted, not doubled.
+		g, err := installGuard()
+		if err != nil {
+			_ = fw.Close()
+			_ = slipcore.Stop()
+			eg.Close()
+			return fmt.Errorf("the persistent guard of the kill switch: %w", err)
+		}
+		b.g = g
+	}
 	if err := addRoutes(luid, plan); err != nil {
 		_ = fw.Close()
 		_ = slipcore.Stop()
@@ -119,7 +149,9 @@ func (b *tunBackend) Restart(configJson, assetDir string, opts TunOptions) error
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.eg == nil || b.fw == nil {
-		return errors.New("no tunnel to restart")
+		// The first attempt after a crash: the guard of the dead session is in
+		// the system, but there is no tunnel of ours to rebuild under it.
+		return b.startLocked(configJson, assetDir, opts)
 	}
 
 	network, err := slipcore.NewTunnelNetwork()
@@ -148,6 +180,16 @@ func (b *tunBackend) Restart(configJson, assetDir string, opts TunOptions) error
 		_ = slipcore.Stop()
 		return err
 	}
+	if opts.KillSwitch && b.g == nil {
+		// The guard should be there; if it is not for any reason, put it back
+		// before the routes send anything into the adapter.
+		g, err := installGuard()
+		if err != nil {
+			_ = slipcore.Stop()
+			return err
+		}
+		b.g = g
+	}
 	if err := addRoutes(luid, plan); err != nil {
 		_ = slipcore.Stop()
 		return err
@@ -159,10 +201,11 @@ func (b *tunBackend) Restart(configJson, assetDir string, opts TunOptions) error
 
 // Stop takes the tunnel down. Stopping the core closes the adapter, and an
 // adapter that is gone takes its address, its DNS and its routes with it: there
-// is nothing to undo one by one, and a service that dies leaves nothing behind
-// either. The firewall rules go last: with the kill switch on, the traffic stays
-// blocked until the tunnel is really gone, and then the PC has its internet back
-// at once. Safe to call when nothing runs.
+// is nothing to undo one by one. The dynamic rules of the session go, then the
+// persistent guard, then the egress: the traffic stays blocked until the tunnel
+// is really gone, and only an explicit Stop lets the PC out with its own address
+// again. Safe to call when nothing runs; the guard is released even when only a
+// dead session's guard is in the system (see RestoreSession).
 func (b *tunBackend) Stop() error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -172,6 +215,12 @@ func (b *tunBackend) Stop() error {
 			err = ferr
 		}
 		b.fw = nil
+	}
+	if gerr := releaseGuard(); gerr == nil {
+		_ = b.g.Close()
+		b.g = nil
+	} else if err == nil {
+		err = gerr
 	}
 	if b.eg != nil {
 		b.eg.Close()

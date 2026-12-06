@@ -126,6 +126,57 @@ func (t *fakeTun) setRestartErr(err error) {
 	t.restartErr = err
 }
 
+// fakeStore stands in for the encrypted file of a protected session.
+type fakeStore struct {
+	mu      sync.Mutex
+	saved   StartParams
+	has     bool
+	saves   int
+	clears  int
+	saveErr error
+	loadErr error
+}
+
+func (s *fakeStore) Save(p StartParams) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.saves++
+	if s.saveErr != nil {
+		return s.saveErr
+	}
+	s.saved, s.has = p, true
+	return nil
+}
+
+func (s *fakeStore) Load() (StartParams, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.loadErr != nil {
+		return StartParams{}, false, s.loadErr
+	}
+	return s.saved, s.has, nil
+}
+
+func (s *fakeStore) Clear() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.clears++
+	s.saved, s.has = StartParams{}, false
+	return nil
+}
+
+func (s *fakeStore) put(p StartParams) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.saved, s.has = p, true
+}
+
+func (s *fakeStore) kept() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.has
+}
+
 // fakeClock is a clock the test moves by hand.
 type fakeClock struct {
 	mu sync.Mutex

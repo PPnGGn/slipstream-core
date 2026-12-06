@@ -91,6 +91,26 @@ func prefixList(ss ...string) []netip.Prefix {
 //     that programs fall back to IPv4 at once instead of leaving by the physical
 //     adapter.
 //   - Kill switch: everything else is blocked outside the tunnel.
+//
+// planGuard makes the rules of the persistent guard: the smallest set that holds
+// the traffic when the service is not running. It is put into the system in a
+// sublayer of its own, with the PERSISTENT flag, so a crash of the service (or a
+// reboot) does not take it down with the dynamic rules of the session.
+//
+// It is the same last line as the kill switch, and it knows nothing of the
+// choices of the user: DHCP keeps the lease of the physical adapter, the service
+// itself may connect (that is how the tunnel comes back), everything else is
+// blocked, both families. A permit here would be a hole that outlives the
+// service, so there are no others.
+func planGuard() []fwRule {
+	return []fwRule{
+		{Name: "guard: permit the service", Weight: wService, Action: fwPermit, Hard: true, V4: true, V6: true, OwnProcess: true},
+		{Name: "guard: permit DHCP IPv4", Weight: wException, Action: fwPermit, Hard: true, V4: true, Protos: []uint8{protoUDP}, LocalPort: 68, RemotePort: 67},
+		{Name: "guard: permit DHCP IPv6", Weight: wException, Action: fwPermit, Hard: true, V6: true, Protos: []uint8{protoUDP}, LocalPort: 546, RemotePort: 547},
+		{Name: "guard: block everything else", Weight: wBlockAll, Action: fwBlock, V4: true, V6: true},
+	}
+}
+
 func planFirewall(opts FirewallOptions) []fwRule {
 	rules := []fwRule{
 		{Name: "permit the service", Weight: wService, Action: fwPermit, Hard: true, V4: true, V6: true, OwnProcess: true},

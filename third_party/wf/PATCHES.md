@@ -25,3 +25,13 @@ that moment, which is often in a service that has xray inside it.
 **To drop this copy:** when upstream fixes the allocator (or a newer Go makes
 the write barrier accept the case), delete `third_party/wf`, remove the
 `replace` line from `go.mod` and run `go mod tidy`.
+
+## 2. `firewall.go`: `RulesByProvider`
+
+**Why.** The persistent guard of the Windows service owns one provider and has
+to find, reuse or delete its own rules after a crash, without reading and
+parsing every filter of the system.
+
+**Change.** A `RulesByProvider` that is `Rules` with the enumeration template
+narrowed by the provider key. The WFP API supports it directly; the original
+library only exposed the unfiltered enumeration.

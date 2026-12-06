@@ -28,7 +28,10 @@ Windows only:
                   methods: status start stop query_traffic query_memory measure_delay import_geo subscribe
   install       register the service (as administrator); the program must be under Program Files
                   -dev     allow any folder, on your own PC
-  uninstall     stop and remove the service (as administrator)
+  uninstall     stop and remove the service (as administrator); releases the kill switch guard
+  release       emergency way out when the service cannot start and the traffic stays blocked
+                (as administrator): remove the persistent kill switch guard and the kept session
+                  -data    folder for the files of the service (default %ProgramData%\Slipstream)
   run-service   what the service manager starts; not for people
 `
 

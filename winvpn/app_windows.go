@@ -57,13 +57,22 @@ func Start(opts Options) (*App, error) {
 		return nil, fmt.Errorf("listen on the pipe %s: %w", PipePath(opts.PipeName), err)
 	}
 
-	ctl := NewController(CoreEngine{}, newTunBackend(), opts.Paths.Assets)
+	ctl := NewController(CoreEngine{}, newTunBackend(), opts.Paths.Assets, WithSessionStore(newSessionStore(opts.Paths)))
 	slipcore.SetLogHandler(logFanout{w: logs, ctl: ctl})
 	slipcore.SetTunnelHandler(ctl)
 
 	a := &App{ctl: ctl, l: l, logs: logs, served: make(chan struct{})}
 	xray, commit := ctl.Versions()
 	fmt.Fprintf(logs, "%s service started, pipe %s, core %s, xray %s\n", time.Now().Format("2006-01-02 15:04:05.000"), PipePath(opts.PipeName), commit, xray)
+
+	// A protected tunnel of the service that died is brought back before the
+	// app can talk to us: the guard of the dead session holds the traffic while
+	// this runs, so the gap does not leak.
+	if restored, err := ctl.RestoreSession(); err != nil {
+		fmt.Fprintf(logs, "%s the kept session cannot be restored: %v\n", time.Now().Format("2006-01-02 15:04:05.000"), err)
+	} else if restored {
+		fmt.Fprintf(logs, "%s the protected tunnel is back\n", time.Now().Format("2006-01-02 15:04:05.000"))
+	}
 
 	srv := NewServer(ctl, NewGeoImporter(opts.Paths.Assets))
 	go func() {

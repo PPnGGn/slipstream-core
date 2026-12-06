@@ -232,6 +232,65 @@ func TestPlanRulesAreWellFormed(t *testing.T) {
 	}
 }
 
+// The guard is what holds the traffic when the service is not running, so it
+// has to close everything on its own: the service itself may connect (to bring
+// the tunnel back) and DHCP may renew the lease of the physical adapter, and
+// nothing else.
+func TestPlanGuardHoldsEverythingButTheServiceAndDHCP(t *testing.T) {
+	rules := planGuard()
+	all := mustOne(t, rules, "guard: block everything else")
+	if all.Action != fwBlock || !all.V4 || !all.V6 {
+		t.Errorf("guard block = %+v, want a block in both families", all)
+	}
+	svc := mustOne(t, rules, "guard: permit the service")
+	if svc.Action != fwPermit || !svc.OwnProcess || !svc.Hard || !svc.V4 || !svc.V6 {
+		t.Errorf("guard service permit = %+v", svc)
+	}
+	d4 := mustOne(t, rules, "guard: permit DHCP IPv4")
+	if d4.Action != fwPermit || d4.LocalPort != 68 || d4.RemotePort != 67 || !hasProto(d4, protoUDP) || !d4.V4 || d4.V6 {
+		t.Errorf("guard DHCP IPv4 = %+v", d4)
+	}
+	d6 := mustOne(t, rules, "guard: permit DHCP IPv6")
+	if d6.LocalPort != 546 || d6.RemotePort != 547 || !hasProto(d6, protoUDP) || d6.V4 || !d6.V6 {
+		t.Errorf("guard DHCP IPv6 = %+v", d6)
+	}
+	for _, r := range rules {
+		if r.Name != all.Name && r.Weight <= all.Weight {
+			t.Errorf("rule %q (weight %d) does not outrank the guard block (weight %d)", r.Name, r.Weight, all.Weight)
+		}
+	}
+}
+
+// Nothing beyond the service and DHCP may get out while the guard is the only
+// thing left: a permit here would be a hole that outlives the service.
+func TestPlanGuardPermitsOnlyTheServiceAndDHCP(t *testing.T) {
+	for _, r := range planGuard() {
+		if r.Action != fwPermit {
+			continue
+		}
+		switch r.Name {
+		case "guard: permit the service", "guard: permit DHCP IPv4", "guard: permit DHCP IPv6":
+		default:
+			t.Errorf("the guard permits %q: %+v", r.Name, r)
+		}
+	}
+}
+
+// The guard does not follow the choices of the user: it is the last line of
+// defence, and it closes both families whatever IPv6 or LAN bypass were set to.
+func TestPlanGuardAlwaysBlocksBothFamilies(t *testing.T) {
+	rules := planGuard()
+	all := mustOne(t, rules, "guard: block everything else")
+	if !all.V4 || !all.V6 {
+		t.Errorf("guard block = %+v, want both families", all)
+	}
+	for _, r := range rules {
+		if len(r.RemoteNets) != 0 || r.Tunnel || r.Loopback {
+			t.Errorf("the guard depends on a user choice: %+v", r)
+		}
+	}
+}
+
 func hasPrefix(list []netip.Prefix, s string) bool {
 	want := netip.MustParsePrefix(s)
 	for _, p := range list {
