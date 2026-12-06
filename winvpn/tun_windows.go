@@ -117,13 +117,14 @@ func (b *tunBackend) startLocked(configJson, assetDir string, opts TunOptions) e
 		// The guard is placed before the routes, so that a crash at any moment
 		// from here on leaves the traffic blocked. A guard that is already there
 		// (the service died under a protected session) is adopted, not doubled.
-		g, err := installGuard()
+		g, err := installGuard(opts)
 		if err != nil {
 			_ = fw.Close()
 			_ = slipcore.Stop()
 			eg.Close()
 			return fmt.Errorf("the persistent guard of the kill switch: %w", err)
 		}
+		_ = b.g.Close()
 		b.g = g
 	}
 	if err := addRoutes(luid, plan); err != nil {
@@ -163,6 +164,18 @@ func (b *tunBackend) Restart(configJson, assetDir string, opts TunOptions) error
 		return err
 	}
 
+	// The new request may want other rules: bring the guard into step before
+	// anything is taken down, so a reconnect that keeps the kill switch on is not
+	// protected by an older set for a moment.
+	if opts.KillSwitch {
+		g, err := installGuard(opts)
+		if err != nil {
+			return err
+		}
+		_ = b.g.Close()
+		b.g = g
+	}
+
 	// The core only: the firewall stays, so the traffic is held while nothing
 	// reads the adapter.
 	if err := slipcore.Stop(); err != nil {
@@ -176,19 +189,32 @@ func (b *tunBackend) Restart(configJson, assetDir string, opts TunOptions) error
 	if err := slipcore.StartDevice(configJson, dev, assetDir); err != nil {
 		return err
 	}
-	if err := b.fw.setTunnelLUID(uint64(luid)); err != nil {
-		_ = slipcore.Stop()
-		return err
-	}
-	if opts.KillSwitch && b.g == nil {
-		// The guard should be there; if it is not for any reason, put it back
-		// before the routes send anything into the adapter.
-		g, err := installGuard()
+	newOpts := FirewallOptions{KillSwitch: opts.KillSwitch, IPv6: opts.IPv6, LanBypass: opts.LanBypass}
+	if b.fw.opts != newOpts {
+		// The rules of the held session were made for other choices. The guard,
+		// installed above, holds the traffic while they change places.
+		if err := b.fw.Close(); err != nil {
+			return fmt.Errorf("take the rules of the held session down: %w", err)
+		}
+		fw, err := enableFirewall(uint64(luid), newOpts)
 		if err != nil {
 			_ = slipcore.Stop()
 			return err
 		}
-		b.g = g
+		b.fw = fw
+	} else if err := b.fw.setTunnelLUID(uint64(luid)); err != nil {
+		_ = slipcore.Stop()
+		return err
+	}
+	if !opts.KillSwitch {
+		// The user turned the kill switch off: the new rules are in place, and
+		// the guard of the held session (or one an earlier crash left) goes.
+		if err := releaseGuard(); err != nil {
+			_ = slipcore.Stop()
+			return fmt.Errorf("release the guard of the held session: %w", err)
+		}
+		_ = b.g.Close()
+		b.g = nil
 	}
 	if err := addRoutes(luid, plan); err != nil {
 		_ = slipcore.Stop()

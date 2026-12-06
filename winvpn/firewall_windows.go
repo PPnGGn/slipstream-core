@@ -32,6 +32,9 @@ var firewallSublayer = wf.SublayerID(windows.GUID{
 type firewall struct {
 	sess  *wf.Session
 	appID string
+	// opts are the rules of the plan this session was made from. A reconnect
+	// that asks for other rules rebuilds the session instead of keeping them.
+	opts  FirewallOptions
 	added []addedRule
 }
 
@@ -65,7 +68,7 @@ func enableFirewall(tunnelLUID uint64, opts FirewallOptions) (*firewall, error) 
 	if err != nil {
 		return nil, fmt.Errorf("open the Windows Filtering Platform (needs administrator rights, and the Base Filtering Engine service): %w", err)
 	}
-	fw := &firewall{sess: sess, appID: appID}
+	fw := &firewall{sess: sess, appID: appID, opts: opts}
 
 	if err := sess.AddSublayer(&wf.Sublayer{ID: firewallSublayer, Name: "Slipstream VPN", Weight: 0xffff}); err != nil {
 		_ = fw.Close()
@@ -178,12 +181,23 @@ func toWFRulesWithID(r fwRule, tunnelLUID uint64, appID string, nextID func() (w
 		action = wf.ActionBlock
 	}
 
+	// A rule at ALE auth connect sees a connection once, with the program
+	// known; a rule at the outbound transport layer sees every packet, and is
+	// the only place where a protocol without connections, ICMP, can be stopped.
 	var layers []wf.LayerID
 	if r.V4 {
-		layers = append(layers, wf.LayerALEAuthConnectV4)
+		if r.Transport {
+			layers = append(layers, wf.LayerOutboundTransportV4)
+		} else {
+			layers = append(layers, wf.LayerALEAuthConnectV4)
+		}
 	}
 	if r.V6 {
-		layers = append(layers, wf.LayerALEAuthConnectV6)
+		if r.Transport {
+			layers = append(layers, wf.LayerOutboundTransportV6)
+		} else {
+			layers = append(layers, wf.LayerALEAuthConnectV6)
+		}
 	}
 
 	var out []*wf.Rule

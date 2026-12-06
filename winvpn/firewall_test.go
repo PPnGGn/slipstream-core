@@ -86,13 +86,70 @@ func TestPlanAlwaysLetsTheServiceLoopbackAndTunnelThrough(t *testing.T) {
 	}
 }
 
-// Without the kill switch and with IPv6 on, nothing but DNS is held back: the
-// rest of the PC's traffic is the tunnel's business (its routes), as before.
+// ICMP does not connect: it has no ALE auth connect moment, so a rule there
+// would never see a ping. It is stopped at the outbound transport layer, where
+// every packet passes. IPv6 off means ICMPv6 too: one hole is enough to learn
+// the real address of the PC.
+func TestPlanBlocksICMPOutsideTheTunnel(t *testing.T) {
+	rules := planFirewall(FirewallOptions{KillSwitch: true})
+	v4 := mustOne(t, rules, "block ICMP")
+	if v4.Action != fwBlock || !v4.V4 || v4.V6 || !v4.Transport || !hasProto(v4, protoICMP) {
+		t.Errorf("ICMP rule = %+v", v4)
+	}
+	v6 := mustOne(t, rules, "block ICMPv6")
+	if v6.Action != fwBlock || v6.V4 || !v6.V6 || !v6.Transport || !hasProto(v6, protoICMPv6) {
+		t.Errorf("ICMPv6 rule = %+v", v6)
+	}
+}
+
+// With IPv6 in use, ICMPv6 carries Neighbor Discovery. Stopping it would break
+// the family instead of protecting it, so only ICMPv4 is stopped then.
+func TestPlanKeepsICMPv6WhenIPv6IsOn(t *testing.T) {
+	for _, opts := range []FirewallOptions{{IPv6: true}, {KillSwitch: true, IPv6: true, LanBypass: true}} {
+		if got := rulesNamed(planFirewall(opts), "block ICMPv6"); len(got) != 0 {
+			t.Errorf("%+v: ICMPv6 is blocked, which breaks Neighbor Discovery: %v", opts, got)
+		}
+		if len(rulesNamed(planFirewall(opts), "block ICMP")) != 1 {
+			t.Errorf("%+v: ICMPv4 is not blocked", opts)
+		}
+	}
+}
+
+// DNS over TLS and DNS over QUIC are DNS with the name in the clear on a port the
+// port-53 guard does not see. They are held back like the rest of DNS: Windows
+// asks the resolvers of all adapters, and a provider that speaks DoT would hear
+// every name even with the tunnel up.
+func TestPlanBlocksDNSOverTLS(t *testing.T) {
+	for _, opts := range []FirewallOptions{{IPv6: true}, {KillSwitch: true, LanBypass: true}} {
+		rules := planFirewall(opts)
+		dot := mustOne(t, rules, "block DNS over TLS")
+		if dot.Action != fwBlock || dot.RemotePort != 853 || !dot.V4 || !dot.V6 {
+			t.Errorf("%+v: DoT rule = %+v, want a block of port 853 in both families", opts, dot)
+		}
+		if !hasProto(dot, protoUDP) || !hasProto(dot, protoTCP) {
+			t.Errorf("%+v: DoT protocols %v, want UDP (DoQ) and TCP", opts, dot.Protos)
+		}
+		if dot.Transport {
+			t.Errorf("%+v: DoT rule = %+v, want it at ALE auth connect", opts, dot)
+		}
+	}
+}
+
+// Without the kill switch and with IPv6 on, only the guards that always apply
+// hold anything back: DNS in all its forms, and ICMPv4 (which cannot be tied to
+// the tunnel). The rest of the PC's traffic is the tunnel's business (its
+// routes), as before.
 func TestPlanWithoutKillSwitchBlocksNothingElse(t *testing.T) {
+	always := map[string]bool{"block DNS": true, "block DNS over TLS": true, "block ICMP": true}
 	rules := planFirewall(FirewallOptions{IPv6: true})
 	for _, r := range rules {
-		if r.Action == fwBlock && r.Name != "block DNS" {
+		if r.Action == fwBlock && !always[r.Name] {
 			t.Errorf("rule %q blocks, though neither the kill switch nor IPv6 off was asked for", r.Name)
+		}
+	}
+	for name := range always {
+		if len(rulesNamed(rules, name)) != 1 {
+			t.Errorf("the always-on guard %q is missing", name)
 		}
 	}
 }
@@ -237,7 +294,7 @@ func TestPlanRulesAreWellFormed(t *testing.T) {
 // the tunnel back) and DHCP may renew the lease of the physical adapter, and
 // nothing else.
 func TestPlanGuardHoldsEverythingButTheServiceAndDHCP(t *testing.T) {
-	rules := planGuard()
+	rules := planGuard(false)
 	all := mustOne(t, rules, "guard: block everything else")
 	if all.Action != fwBlock || !all.V4 || !all.V6 {
 		t.Errorf("guard block = %+v, want a block in both families", all)
@@ -254,6 +311,16 @@ func TestPlanGuardHoldsEverythingButTheServiceAndDHCP(t *testing.T) {
 	if d6.LocalPort != 546 || d6.RemotePort != 547 || !hasProto(d6, protoUDP) || d6.V4 || !d6.V6 {
 		t.Errorf("guard DHCP IPv6 = %+v", d6)
 	}
+	// ICMP never reaches the block above: it has to be stopped at the layer
+	// where every packet is seen, or the guard holds everything but a ping.
+	icmp4 := mustOne(t, rules, "guard: block ICMP")
+	if icmp4.Action != fwBlock || !icmp4.V4 || icmp4.V6 || !icmp4.Transport || !hasProto(icmp4, protoICMP) {
+		t.Errorf("guard ICMP = %+v", icmp4)
+	}
+	icmp6 := mustOne(t, rules, "guard: block ICMPv6")
+	if icmp6.Action != fwBlock || icmp6.V4 || !icmp6.V6 || !icmp6.Transport || !hasProto(icmp6, protoICMPv6) {
+		t.Errorf("guard ICMPv6 = %+v", icmp6)
+	}
 	for _, r := range rules {
 		if r.Name != all.Name && r.Weight <= all.Weight {
 			t.Errorf("rule %q (weight %d) does not outrank the guard block (weight %d)", r.Name, r.Weight, all.Weight)
@@ -264,7 +331,7 @@ func TestPlanGuardHoldsEverythingButTheServiceAndDHCP(t *testing.T) {
 // Nothing beyond the service and DHCP may get out while the guard is the only
 // thing left: a permit here would be a hole that outlives the service.
 func TestPlanGuardPermitsOnlyTheServiceAndDHCP(t *testing.T) {
-	for _, r := range planGuard() {
+	for _, r := range planGuard(false) {
 		if r.Action != fwPermit {
 			continue
 		}
@@ -279,15 +346,28 @@ func TestPlanGuardPermitsOnlyTheServiceAndDHCP(t *testing.T) {
 // The guard does not follow the choices of the user: it is the last line of
 // defence, and it closes both families whatever IPv6 or LAN bypass were set to.
 func TestPlanGuardAlwaysBlocksBothFamilies(t *testing.T) {
-	rules := planGuard()
-	all := mustOne(t, rules, "guard: block everything else")
-	if !all.V4 || !all.V6 {
-		t.Errorf("guard block = %+v, want both families", all)
-	}
-	for _, r := range rules {
-		if len(r.RemoteNets) != 0 || r.Tunnel || r.Loopback {
-			t.Errorf("the guard depends on a user choice: %+v", r)
+	for _, ipv6 := range []bool{false, true} {
+		rules := planGuard(ipv6)
+		all := mustOne(t, rules, "guard: block everything else")
+		if !all.V4 || !all.V6 {
+			t.Errorf("guard (IPv6 %t) block = %+v, want both families", ipv6, all)
 		}
+		for _, r := range rules {
+			if len(r.RemoteNets) != 0 || r.Tunnel || r.Loopback {
+				t.Errorf("the guard depends on a user choice: %+v", r)
+			}
+		}
+	}
+}
+
+// With IPv6 in use the guard leaves ICMPv6 alone, exactly like the session's own
+// rules: Neighbor Discovery has to keep working under the guard.
+func TestPlanGuardKeepsICMPv6WhenIPv6IsOn(t *testing.T) {
+	if got := rulesNamed(planGuard(true), "guard: block ICMPv6"); len(got) != 0 {
+		t.Errorf("the guard blocks ICMPv6 with IPv6 on: %v", got)
+	}
+	if got := rulesNamed(planGuard(false), "guard: block ICMPv6"); len(got) != 1 {
+		t.Errorf("the guard leaves ICMPv6 open with IPv6 off: %v", got)
 	}
 }
 

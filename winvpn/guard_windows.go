@@ -3,9 +3,12 @@
 package winvpn
 
 import (
+	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
+	"strconv"
 
 	"github.com/tailscale/wf"
 	"golang.org/x/sys/windows"
@@ -53,14 +56,21 @@ func (g *guard) Close() error {
 	return err
 }
 
-// guardRuleID names the i-th filter of the guard. The ids are fixed, so a start
-// after a crash meets the rules that are already there instead of adding a
-// second set beside them.
-func guardRuleID(i int) wf.RuleID {
-	return wf.RuleID(windows.GUID{
-		Data1: 0x51b0a300 + uint32(i), Data2: 0x7c2d, Data3: 0x4e19,
-		Data4: [8]byte{0x9f, 0x64, 0x1a, 0x38, 0xc5, 0x72, 0x0b, 0xe1},
-	})
+// guardRuleID names the filter of the rule called name for the i-th layer it
+// needs. The id is made from the name, not from its place in the plan, so a
+// version of the service that adds a rule gets an id of its own instead of
+// taking the id of a rule that means something else: a start after a crash
+// meets the rules that are already there instead of adding a second set beside
+// them, and a rule that moved gets its old copy removed.
+func guardRuleID(name string, i int) wf.RuleID {
+	sum := sha256.Sum256([]byte("slipstream guard\x00" + name + "\x00" + strconv.Itoa(i)))
+	guid := windows.GUID{
+		Data1: binary.LittleEndian.Uint32(sum[0:4]),
+		Data2: binary.LittleEndian.Uint16(sum[4:6]),
+		Data3: binary.LittleEndian.Uint16(sum[6:8]),
+	}
+	copy(guid.Data4[:], sum[8:16])
+	return wf.RuleID(guid)
 }
 
 // installGuard puts the persistent guard into the system, or adopts the one an
@@ -68,7 +78,7 @@ func guardRuleID(i int) wf.RuleID {
 // provider, the sublayer and the rules are found by their fixed ids, and only
 // what is missing is added. Nothing is removed before the new rules are in, so
 // the traffic is never let out in between.
-func installGuard() (*guard, error) {
+func installGuard(opts TunOptions) (*guard, error) {
 	exe, err := os.Executable()
 	if err != nil {
 		return nil, fmt.Errorf("find our own program: %w", err)
@@ -148,12 +158,12 @@ func installGuard() (*guard, error) {
 		have[r.ID] = true
 	}
 
-	serial := 0
 	wanted := map[wf.RuleID]bool{}
-	for _, r := range planGuard() {
+	for _, r := range planGuard(opts.IPv6) {
+		layer := 0
 		rules, err := toWFRulesWithID(r, 0, appID, func() (wf.RuleID, error) {
-			id := guardRuleID(serial)
-			serial++
+			id := guardRuleID(r.Name, layer)
+			layer++
 			return id, nil
 		})
 		if err != nil {

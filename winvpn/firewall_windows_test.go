@@ -66,6 +66,24 @@ func TestToWFRulesKeepsTheConditions(t *testing.T) {
 	}
 }
 
+// ICMP has to sit at the outbound transport layer: ALE auth connect is the
+// moment a program connects, and a ping never does.
+func TestToWFRulesPutsICMPAtTheTransportLayer(t *testing.T) {
+	rules := planFirewall(FirewallOptions{})
+	for name, wantLayer := range map[string]wf.LayerID{
+		"block ICMP":   wf.LayerOutboundTransportV4,
+		"block ICMPv6": wf.LayerOutboundTransportV6,
+	} {
+		got, err := toWFRules(mustOne(t, rules, name), 1, "app")
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if len(got) != 1 || got[0].Layer != wantLayer {
+			t.Errorf("%s: layers %+v, want one rule in %v", name, got, wantLayer)
+		}
+	}
+}
+
 func TestToWFRulesPutsTheTunnelAdapterIntoTheCondition(t *testing.T) {
 	rules, err := toWFRules(fwRule{Name: "t", V4: true, Tunnel: true, Action: fwPermit}, 777, "app")
 	if err != nil {

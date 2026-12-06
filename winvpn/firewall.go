@@ -26,8 +26,10 @@ const (
 )
 
 const (
-	protoTCP uint8 = 6
-	protoUDP uint8 = 17
+	protoICMP   uint8 = 1
+	protoTCP    uint8 = 6
+	protoUDP    uint8 = 17
+	protoICMPv6 uint8 = 58
 )
 
 // The weights, from first to last.
@@ -39,6 +41,7 @@ const (
 	wException = 11 // what the blocks below must not catch: DHCP
 	wLAN       = 10
 	wBlockV6   = 5
+	wBlockRaw  = 4 // ICMP, in its own layer: the weight is only a stable number
 	wBlockAll  = 1 // the kill switch: last
 )
 
@@ -57,6 +60,10 @@ type fwRule struct {
 	OwnProcess bool // the connection is made by this program (the service)
 	Loopback   bool // the connection stays on this PC
 	Tunnel     bool // the connection leaves through the tunnel's adapter
+	// Transport puts the rule at the outbound transport layer, where every
+	// packet is seen, instead of ALE auth connect, where a connection is seen
+	// once. It is where a protocol without connections, ICMP, has to be stopped.
+	Transport bool
 
 	Protos     []uint8        // the protocol is one of these
 	LocalPort  uint16         // 0 for any
@@ -97,18 +104,29 @@ func prefixList(ss ...string) []netip.Prefix {
 // sublayer of its own, with the PERSISTENT flag, so a crash of the service (or a
 // reboot) does not take it down with the dynamic rules of the session.
 //
-// It is the same last line as the kill switch, and it knows nothing of the
-// choices of the user: DHCP keeps the lease of the physical adapter, the service
-// itself may connect (that is how the tunnel comes back), everything else is
-// blocked, both families. A permit here would be a hole that outlives the
-// service, so there are no others.
-func planGuard() []fwRule {
-	return []fwRule{
+// It is the same last line as the kill switch: DHCP keeps the lease of the
+// physical adapter, the service itself may connect (that is how the tunnel comes
+// back), everything else is blocked, both families. A permit here would be a hole
+// that outlives the service, so there are no others. ICMPv6 is blocked only when
+// IPv6 is off: with IPv6 in use it carries Neighbor Discovery, and stopping it
+// would break the family rather than protect it.
+func planGuard(ipv6 bool) []fwRule {
+	rules := []fwRule{
 		{Name: "guard: permit the service", Weight: wService, Action: fwPermit, Hard: true, V4: true, V6: true, OwnProcess: true},
 		{Name: "guard: permit DHCP IPv4", Weight: wException, Action: fwPermit, Hard: true, V4: true, Protos: []uint8{protoUDP}, LocalPort: 68, RemotePort: 67},
 		{Name: "guard: permit DHCP IPv6", Weight: wException, Action: fwPermit, Hard: true, V6: true, Protos: []uint8{protoUDP}, LocalPort: 546, RemotePort: 547},
-		{Name: "guard: block everything else", Weight: wBlockAll, Action: fwBlock, V4: true, V6: true},
+		// The block below is at ALE auth connect, where a connection is seen;
+		// ICMP has no connection and must be stopped packet by packet, or it
+		// would leave with the real address while the guard holds the rest.
+		{Name: "guard: block ICMP", Weight: wBlockRaw, Action: fwBlock, V4: true, Protos: []uint8{protoICMP}, Transport: true},
 	}
+	// ICMPv6 carries Neighbor Discovery: with IPv6 in use, stopping it would
+	// break the family instead of protecting it. It is blocked only when IPv6 is
+	// off, where it is a way out of a PC that has no IPv6 tunnel.
+	if !ipv6 {
+		rules = append(rules, fwRule{Name: "guard: block ICMPv6", Weight: wBlockRaw, Action: fwBlock, V6: true, Protos: []uint8{protoICMPv6}, Transport: true})
+	}
+	return append(rules, fwRule{Name: "guard: block everything else", Weight: wBlockAll, Action: fwBlock, V4: true, V6: true})
 }
 
 func planFirewall(opts FirewallOptions) []fwRule {
@@ -117,6 +135,10 @@ func planFirewall(opts FirewallOptions) []fwRule {
 		{Name: "permit loopback", Weight: wLoopback, Action: fwPermit, V4: true, V6: true, Loopback: true},
 		{Name: "permit the tunnel", Weight: wTunnel, Action: fwPermit, V4: true, V6: true, Tunnel: true},
 		{Name: "block DNS", Weight: wDNS, Action: fwBlock, V4: true, V6: true, Protos: []uint8{protoUDP, protoTCP}, RemotePort: 53},
+		{Name: "block DNS over TLS", Weight: wDNS, Action: fwBlock, V4: true, V6: true, Protos: []uint8{protoUDP, protoTCP}, RemotePort: 853},
+		// ICMP carries no connection, so the ALE layers never see it; it is
+		// stopped packet by packet. A reply to a ping names the real address.
+		{Name: "block ICMP", Weight: wBlockRaw, Action: fwBlock, V4: true, Protos: []uint8{protoICMP}, Transport: true},
 		{Name: "permit DHCP IPv4", Weight: wException, Action: fwPermit, Hard: true, V4: true, Protos: []uint8{protoUDP}, LocalPort: 68, RemotePort: 67},
 		{Name: "permit DHCP IPv6", Weight: wException, Action: fwPermit, Hard: true, V6: true, Protos: []uint8{protoUDP}, LocalPort: 546, RemotePort: 547},
 	}
@@ -127,7 +149,13 @@ func planFirewall(opts FirewallOptions) []fwRule {
 		}
 	}
 	if !opts.IPv6 {
-		rules = append(rules, fwRule{Name: "block IPv6", Weight: wBlockV6, Action: fwBlock, V6: true})
+		// ICMPv6 and TCP/UDP alike: the tunnel carries no IPv6, so any IPv6
+		// would take the physical adapter. ICMPv6 is a packet, not a
+		// connection, and has to be stopped at its own layer.
+		rules = append(rules,
+			fwRule{Name: "block IPv6", Weight: wBlockV6, Action: fwBlock, V6: true},
+			fwRule{Name: "block ICMPv6", Weight: wBlockRaw, Action: fwBlock, V6: true, Protos: []uint8{protoICMPv6}, Transport: true},
+		)
 	}
 	if opts.KillSwitch {
 		rules = append(rules, fwRule{Name: "block everything else", Weight: wBlockAll, Action: fwBlock, V4: true, V6: true})

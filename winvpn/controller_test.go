@@ -578,6 +578,40 @@ func TestControllerStartFromBlockedReconnectsWithoutStopping(t *testing.T) {
 	}
 }
 
+// A Start while blocked may carry other choices: the tunnel is rebuilt with them
+// in place, not stopped first (the backend moves its rules and its guard under
+// the held traffic).
+func TestControllerStartFromBlockedAppliesNewOptions(t *testing.T) {
+	tun := &fakeTun{restartErr: errBoom}
+	c, _ := newTestController(newFakeEngine(), tun, WithReconnectBackoff(func(int) time.Duration { return time.Hour }))
+	t.Cleanup(func() { _ = c.Close() })
+	if _, err := c.Start(tunParams(true)); err != nil {
+		t.Fatal(err)
+	}
+	c.OnTunnelLost("gone")
+	waitForState(t, c, StateBlocked)
+
+	tun.setRestartErr(nil)
+	if _, err := c.Start(tunParams(false)); err != nil {
+		t.Fatalf("Start while blocked: %v", err)
+	}
+	if _, stop := tun.calls(); stop != 0 {
+		t.Error("Start while blocked took the tunnel down")
+	}
+	tun.mu.Lock()
+	got := tun.gotOpts
+	tun.mu.Unlock()
+	if got.KillSwitch {
+		t.Error("the new request (kill switch off) did not reach the tunnel")
+	}
+	if n := tun.restarts(); n == 0 {
+		t.Error("Start while blocked did not restart the tunnel")
+	}
+	if got := c.Status().State; got != StateConnected {
+		t.Errorf("state = %q, want connected", got)
+	}
+}
+
 // Stop is the only thing that ends a held session, and it ends the reconnect
 // loop too.
 func TestControllerStopCancelsReconnect(t *testing.T) {
