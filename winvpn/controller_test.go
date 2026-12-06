@@ -204,6 +204,25 @@ func TestControllerTunModeUsesTheBackendOnly(t *testing.T) {
 	}
 }
 
+// A TUN request that does not carry the kill switch means "on": the backend is
+// asked for it, and a lost tunnel will hold the traffic instead of letting it
+// out with the real address.
+func TestControllerTunKillSwitchDefaultsOn(t *testing.T) {
+	tun := &fakeTun{}
+	c, _ := newTestController(newFakeEngine(), tun)
+	t.Cleanup(func() { _ = c.Close() })
+
+	if _, err := c.Start(tunParamsDefault()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if !tun.gotOpts.KillSwitch {
+		t.Error("the tunnel was started without the kill switch for a request that did not ask for it off")
+	}
+	if !c.killSwitch {
+		t.Error("the controller will not hold the traffic when this tunnel drops")
+	}
+}
+
 func TestControllerFailedTunStartIsAnError(t *testing.T) {
 	tun := &fakeTun{startErr: errBoom}
 	c, _ := newTestController(newFakeEngine(), tun)

@@ -95,15 +95,28 @@ type Event struct {
 type StartParams struct {
 	ConfigJSON string `json:"configJson"`
 	Mode       string `json:"mode"`
-	KillSwitch bool   `json:"killSwitch"`
-	IPv6       bool   `json:"ipv6"`
-	LanBypass  bool   `json:"lanBypass"`
+	// KillSwitch blocks everything that does not go through the tunnel. It is a
+	// pointer so that a request that leaves the field out can be told from one
+	// that asks for it off: leaving it out means on in the TUN mode (see
+	// KillSwitchOn).
+	KillSwitch *bool `json:"killSwitch"`
+	IPv6       bool  `json:"ipv6"`
+	LanBypass  bool  `json:"lanBypass"`
 	// HijackDNS says that the config answers the system's DNS itself (the app
 	// injected its policy: port 53 on the "socks" inbound goes to dns-out). The
 	// adapter then gets a DNS address inside the tunnel for xray to catch; without
 	// it a public resolver, whose queries just travel through the tunnel. The same
 	// meaning as hijackDns of the Android app.
 	HijackDNS bool `json:"hijackDns"`
+}
+
+// KillSwitchOn says whether the session this request asks for gets the kill
+// switch. In the TUN mode it is on unless the request says otherwise: a request
+// that does not carry the field (an older app, or a client that forgot it) must
+// not silently lose the protection that keeps the real address from going out
+// when the tunnel drops. The System Proxy mode has no tunnel to guard.
+func (p StartParams) KillSwitchOn() bool {
+	return p.Mode == ModeTun && (p.KillSwitch == nil || *p.KillSwitch)
 }
 
 // TunOptions are the parts of StartParams the TUN mode cares about.

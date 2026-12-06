@@ -118,10 +118,11 @@ func (c *Controller) Start(p StartParams) (string, error) {
 
 	c.setStatus(StatusInfo{State: StateConnecting, Mode: p.Mode})
 
+	killSwitch := p.KillSwitchOn()
 	var addr string
 	var err error
 	if p.Mode == ModeTun {
-		err = c.tun.Start(p.ConfigJSON, c.assetDir, TunOptions{KillSwitch: p.KillSwitch, IPv6: p.IPv6, LanBypass: p.LanBypass, HijackDNS: p.HijackDNS})
+		err = c.tun.Start(p.ConfigJSON, c.assetDir, TunOptions{KillSwitch: killSwitch, IPv6: p.IPv6, LanBypass: p.LanBypass, HijackDNS: p.HijackDNS})
 	} else {
 		addr, err = c.engine.StartProxy(p.ConfigJSON, c.assetDir)
 	}
@@ -132,7 +133,7 @@ func (c *Controller) Start(p StartParams) (string, error) {
 
 	c.mu.Lock()
 	c.active = true
-	c.killSwitch = p.KillSwitch && p.Mode == ModeTun
+	c.killSwitch = killSwitch
 	c.mu.Unlock()
 	c.setStatus(StatusInfo{State: StateConnected, Mode: p.Mode, ListenAddr: addr, ConnectedAtEpochMs: c.now().UnixMilli()})
 	c.startTraffic()

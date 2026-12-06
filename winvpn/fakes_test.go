@@ -191,5 +191,11 @@ func sysproxyParams() StartParams {
 }
 
 func tunParams(killSwitch bool) StartParams {
-	return StartParams{ConfigJSON: testConfig, Mode: ModeTun, KillSwitch: killSwitch, IPv6: true, LanBypass: true, HijackDNS: true}
+	return StartParams{ConfigJSON: testConfig, Mode: ModeTun, KillSwitch: boolPtr(killSwitch), IPv6: true, LanBypass: true, HijackDNS: true}
+}
+
+// tunParamsDefault is a TUN request that does not carry the kill switch field,
+// as an older app sends it: the service must treat it as on.
+func tunParamsDefault() StartParams {
+	return StartParams{ConfigJSON: testConfig, Mode: ModeTun, IPv6: true, LanBypass: true, HijackDNS: true}
 }
