@@ -77,21 +77,47 @@ func TestPlanAlwaysLetsTheServiceLoopbackAndTunnelThrough(t *testing.T) {
 		t.Errorf("own process rule = %+v", own)
 	}
 	loop := mustOne(t, rules, "permit loopback")
-	if loop.Action != fwPermit || !loop.Loopback || !loop.V4 || !loop.V6 {
+	if loop.Action != fwPermit || !loop.Loopback || !loop.Hard || !loop.V4 || !loop.V6 {
 		t.Errorf("loopback rule = %+v", loop)
 	}
 	tun := mustOne(t, rules, "permit the tunnel")
-	if tun.Action != fwPermit || !tun.Tunnel || !tun.V4 || !tun.V6 {
+	if tun.Action != fwPermit || !tun.Tunnel || !tun.Hard || !tun.V4 || !tun.V6 {
 		t.Errorf("tunnel rule = %+v", tun)
+	}
+}
+
+// In WFP, a block in a lower-weight sublayer (the persistent guard at 0xfffe,
+// or the Windows Firewall on the Wintun Public profile) overrides a soft permit
+// in our sublayer (0xffff). Every permit must therefore be Hard.
+func TestPlanAllPermitsAreHard(t *testing.T) {
+	for _, opts := range []FirewallOptions{
+		{},
+		{IPv6: true},
+		{KillSwitch: true, LanBypass: true},
+		{KillSwitch: true, IPv6: true, LanBypass: true},
+	} {
+		for _, r := range planFirewall(opts) {
+			if r.Action == fwPermit && !r.Hard {
+				t.Errorf("%+v: permit rule %q is soft and would be overridden by the guard sublayer", opts, r.Name)
+			}
+		}
+	}
+	for _, ipv6 := range []bool{false, true} {
+		for _, r := range planGuard(ipv6) {
+			if r.Action == fwPermit && !r.Hard {
+				t.Errorf("guard (IPv6 %t): permit rule %q is soft", ipv6, r.Name)
+			}
+		}
 	}
 }
 
 // ICMP does not connect: it has no ALE auth connect moment, so a rule there
 // would never see a ping. It is stopped at the outbound transport layer, where
-// every packet passes. IPv6 off means ICMPv6 too: one hole is enough to learn
-// the real address of the PC.
+// every packet passes, while loopback, the tunnel adapter and (with LAN bypass)
+// the local network are permitted at that same layer above the block. IPv6 off
+// means ICMPv6 too: one hole is enough to learn the real address of the PC.
 func TestPlanBlocksICMPOutsideTheTunnel(t *testing.T) {
-	rules := planFirewall(FirewallOptions{KillSwitch: true})
+	rules := planFirewall(FirewallOptions{KillSwitch: true, LanBypass: true})
 	v4 := mustOne(t, rules, "block ICMP")
 	if v4.Action != fwBlock || !v4.V4 || v4.V6 || !v4.Transport || !hasProto(v4, protoICMP) {
 		t.Errorf("ICMP rule = %+v", v4)
@@ -99,6 +125,19 @@ func TestPlanBlocksICMPOutsideTheTunnel(t *testing.T) {
 	v6 := mustOne(t, rules, "block ICMPv6")
 	if v6.Action != fwBlock || v6.V4 || !v6.V6 || !v6.Transport || !hasProto(v6, protoICMPv6) {
 		t.Errorf("ICMPv6 rule = %+v", v6)
+	}
+
+	loopICMP := mustOne(t, rules, "permit loopback ICMP")
+	if loopICMP.Action != fwPermit || !loopICMP.Hard || !loopICMP.Loopback || !loopICMP.Transport || !loopICMP.V4 || !loopICMP.V6 || loopICMP.Weight <= v4.Weight {
+		t.Errorf("loopback ICMP rule = %+v", loopICMP)
+	}
+	tunICMP := mustOne(t, rules, "permit the tunnel ICMP")
+	if tunICMP.Action != fwPermit || !tunICMP.Hard || !tunICMP.Tunnel || !tunICMP.Transport || !tunICMP.V4 || !tunICMP.V6 || tunICMP.Weight <= v4.Weight {
+		t.Errorf("tunnel ICMP rule = %+v", tunICMP)
+	}
+	lanICMP := mustOne(t, rules, "permit LAN ICMP")
+	if lanICMP.Action != fwPermit || !lanICMP.Hard || !lanICMP.Transport || !lanICMP.V4 || lanICMP.V6 || !hasProto(lanICMP, protoICMP) || lanICMP.Weight <= v4.Weight {
+		t.Errorf("LAN ICMP rule = %+v", lanICMP)
 	}
 }
 

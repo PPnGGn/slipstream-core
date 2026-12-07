@@ -130,22 +130,33 @@ func planGuard(ipv6 bool) []fwRule {
 }
 
 func planFirewall(opts FirewallOptions) []fwRule {
+	// Every permit is Hard: when the kill switch is on, the persistent guard sits
+	// in a sublayer right below ours with "guard: block everything else", and in
+	// WFP a block in a lower sublayer overrides a soft permit in a higher one.
+	// Clearing the action-write right makes our permits final across sublayers
+	// (including the Windows Firewall on the Wintun adapter's Public profile).
 	rules := []fwRule{
 		{Name: "permit the service", Weight: wService, Action: fwPermit, Hard: true, V4: true, V6: true, OwnProcess: true},
-		{Name: "permit loopback", Weight: wLoopback, Action: fwPermit, V4: true, V6: true, Loopback: true},
-		{Name: "permit the tunnel", Weight: wTunnel, Action: fwPermit, V4: true, V6: true, Tunnel: true},
+		{Name: "permit loopback", Weight: wLoopback, Action: fwPermit, Hard: true, V4: true, V6: true, Loopback: true},
+		{Name: "permit loopback ICMP", Weight: wLoopback, Action: fwPermit, Hard: true, V4: true, V6: true, Loopback: true, Transport: true},
+		{Name: "permit the tunnel", Weight: wTunnel, Action: fwPermit, Hard: true, V4: true, V6: true, Tunnel: true},
+		{Name: "permit the tunnel ICMP", Weight: wTunnel, Action: fwPermit, Hard: true, V4: true, V6: true, Tunnel: true, Transport: true},
 		{Name: "block DNS", Weight: wDNS, Action: fwBlock, V4: true, V6: true, Protos: []uint8{protoUDP, protoTCP}, RemotePort: 53},
 		{Name: "block DNS over TLS", Weight: wDNS, Action: fwBlock, V4: true, V6: true, Protos: []uint8{protoUDP, protoTCP}, RemotePort: 853},
 		// ICMP carries no connection, so the ALE layers never see it; it is
-		// stopped packet by packet. A reply to a ping names the real address.
+		// stopped packet by packet outside loopback, the tunnel and (with LAN
+		// bypass) the local network. A reply to a ping names the real address.
 		{Name: "block ICMP", Weight: wBlockRaw, Action: fwBlock, V4: true, Protos: []uint8{protoICMP}, Transport: true},
 		{Name: "permit DHCP IPv4", Weight: wException, Action: fwPermit, Hard: true, V4: true, Protos: []uint8{protoUDP}, LocalPort: 68, RemotePort: 67},
 		{Name: "permit DHCP IPv6", Weight: wException, Action: fwPermit, Hard: true, V6: true, Protos: []uint8{protoUDP}, LocalPort: 546, RemotePort: 547},
 	}
 	if opts.LanBypass {
-		rules = append(rules, fwRule{Name: "permit LAN IPv4", Weight: wLAN, Action: fwPermit, V4: true, RemoteNets: lanNets4})
+		rules = append(rules,
+			fwRule{Name: "permit LAN IPv4", Weight: wLAN, Action: fwPermit, Hard: true, V4: true, RemoteNets: lanNets4},
+			fwRule{Name: "permit LAN ICMP", Weight: wLAN, Action: fwPermit, Hard: true, V4: true, Protos: []uint8{protoICMP}, RemoteNets: lanNets4, Transport: true},
+		)
 		if opts.IPv6 {
-			rules = append(rules, fwRule{Name: "permit LAN IPv6", Weight: wLAN, Action: fwPermit, V6: true, RemoteNets: lanNets6})
+			rules = append(rules, fwRule{Name: "permit LAN IPv6", Weight: wLAN, Action: fwPermit, Hard: true, V6: true, RemoteNets: lanNets6})
 		}
 	}
 	if !opts.IPv6 {

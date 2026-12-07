@@ -69,17 +69,25 @@ func TestToWFRulesKeepsTheConditions(t *testing.T) {
 // ICMP has to sit at the outbound transport layer: ALE auth connect is the
 // moment a program connects, and a ping never does.
 func TestToWFRulesPutsICMPAtTheTransportLayer(t *testing.T) {
-	rules := planFirewall(FirewallOptions{})
-	for name, wantLayer := range map[string]wf.LayerID{
-		"block ICMP":   wf.LayerOutboundTransportV4,
-		"block ICMPv6": wf.LayerOutboundTransportV6,
+	rules := planFirewall(FirewallOptions{LanBypass: true})
+	for name, wantLayers := range map[string][]wf.LayerID{
+		"permit loopback ICMP":   {wf.LayerOutboundTransportV4, wf.LayerOutboundTransportV6},
+		"permit the tunnel ICMP": {wf.LayerOutboundTransportV4, wf.LayerOutboundTransportV6},
+		"permit LAN ICMP":        {wf.LayerOutboundTransportV4},
+		"block ICMP":             {wf.LayerOutboundTransportV4},
+		"block ICMPv6":           {wf.LayerOutboundTransportV6},
 	} {
 		got, err := toWFRules(mustOne(t, rules, name), 1, "app")
 		if err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
-		if len(got) != 1 || got[0].Layer != wantLayer {
-			t.Errorf("%s: layers %+v, want one rule in %v", name, got, wantLayer)
+		if len(got) != len(wantLayers) {
+			t.Fatalf("%s: %d rules, want %d", name, len(got), len(wantLayers))
+		}
+		for i, wantLayer := range wantLayers {
+			if got[i].Layer != wantLayer {
+				t.Errorf("%s[%d]: layer %v, want %v", name, i, got[i].Layer, wantLayer)
+			}
 		}
 	}
 }

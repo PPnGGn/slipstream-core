@@ -69,14 +69,6 @@ func (b *tunBackend) startLocked(configJson, assetDir string, opts TunOptions) e
 	if b.eg != nil {
 		return errors.New("the tunnel is already up")
 	}
-	if !opts.KillSwitch {
-		// A guard an earlier crash left would keep the PC cut off although this
-		// session does not ask for one. The user said no: it goes before the
-		// tunnel, not after.
-		if err := releaseGuard(); err != nil {
-			return fmt.Errorf("release the guard of an earlier session: %w", err)
-		}
-	}
 
 	network, err := slipcore.NewTunnelNetwork()
 	if err != nil {
@@ -113,21 +105,44 @@ func (b *tunBackend) startLocked(configJson, assetDir string, opts TunOptions) e
 		eg.Close()
 		return fmt.Errorf("the firewall rules of the tunnel: %w", err)
 	}
+	hadGuard := b.g != nil
+	adoptedGuard := false
 	if opts.KillSwitch {
 		// The guard is placed before the routes, so that a crash at any moment
 		// from here on leaves the traffic blocked. A guard that is already there
 		// (the service died under a protected session) is adopted, not doubled.
-		g, err := installGuard(opts)
+		g, adopted, err := installGuard(opts)
 		if err != nil {
 			_ = fw.Close()
 			_ = slipcore.Stop()
 			eg.Close()
 			return fmt.Errorf("the persistent guard of the kill switch: %w", err)
 		}
+		adoptedGuard = adopted
 		_ = b.g.Close()
 		b.g = g
+	} else {
+		// A guard an earlier crash left would keep the PC cut off although this
+		// session does not ask for one. Release it only after our dynamic DNS/IPv6
+		// guards are in place, so the gap while the core starts never leaks.
+		if err := releaseGuard(); err != nil {
+			_ = fw.Close()
+			_ = slipcore.Stop()
+			eg.Close()
+			return fmt.Errorf("release the guard of an earlier session: %w", err)
+		}
+		_ = b.g.Close()
+		b.g = nil
 	}
 	if err := addRoutes(luid, plan); err != nil {
+		if opts.KillSwitch && !hadGuard && !adoptedGuard {
+			// A fresh start that never reached a working tunnel has no saved
+			// session to restore; leaving a newly created persistent guard behind
+			// would cut the PC off in StateError with nothing to recover it.
+			_ = releaseGuard()
+			_ = b.g.Close()
+			b.g = nil
+		}
 		_ = fw.Close()
 		_ = slipcore.Stop()
 		eg.Close()
@@ -168,7 +183,7 @@ func (b *tunBackend) Restart(configJson, assetDir string, opts TunOptions) error
 	// anything is taken down, so a reconnect that keeps the kill switch on is not
 	// protected by an older set for a moment.
 	if opts.KillSwitch {
-		g, err := installGuard(opts)
+		g, _, err := installGuard(opts)
 		if err != nil {
 			return err
 		}
@@ -245,8 +260,10 @@ func (b *tunBackend) Stop() error {
 	if gerr := releaseGuard(); gerr == nil {
 		_ = b.g.Close()
 		b.g = nil
-	} else if err == nil {
-		err = gerr
+	} else if b.g != nil || !errors.Is(gerr, windows.ERROR_ACCESS_DENIED) {
+		if err == nil {
+			err = gerr
+		}
 	}
 	if b.eg != nil {
 		b.eg.Close()

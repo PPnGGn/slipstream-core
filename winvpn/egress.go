@@ -11,6 +11,27 @@ import (
 // This file is the part of the TUN mode that needs no Windows: the decisions.
 // The calls that carry them out are in tun_windows.go and egress_windows.go.
 
+// IANA / Windows TunnelType values (MIB_IF_ROW2.TunnelType) for IPv6-over-IPv4
+// transition pseudo-interfaces. They are not real ways out for the core's
+// sockets: tying an IPv6 socket to one encapsulates packets in IPv4 sent by the
+// system, which either loops into our tunnel or is dropped by the kill switch,
+// and Teredo often sits in the table on an IPv4-only PC with nowhere to lead.
+const (
+	tunnelType6to4    = 11
+	tunnelTypeISATAP  = 13
+	tunnelTypeTeredo  = 14
+	tunnelTypeIPHTTPS = 15
+)
+
+func isTransitionTunnel(tunnelType uint32) bool {
+	switch tunnelType {
+	case tunnelType6to4, tunnelTypeISATAP, tunnelTypeTeredo, tunnelTypeIPHTTPS:
+		return true
+	default:
+		return false
+	}
+}
+
 // routeEntry is one row of the routing table, as far as the choice of the way
 // out cares.
 type routeEntry struct {
@@ -19,18 +40,21 @@ type routeEntry struct {
 	PrefixLen   int // 0 for a default route
 	RouteMetric uint32
 	IfMetric    uint32 // the metric of the adapter itself: Windows adds it to the route's
+	Down        bool   // the adapter is not operationally up
+	TunnelType  uint32 // MIB_IF_ROW2.TunnelType, 0 for an ordinary adapter
 }
 
 // pickEgress chooses the adapter the core's own sockets are tied to: the one
 // the best default route leaves through, "best" being the lowest metric of the
 // route plus that of its adapter, which is how Windows itself chooses. exclude
 // is our own adapter: its routes are in the table once the tunnel is up, and it
-// must never be the answer.
+// must never be the answer. Disconnected adapters and IPv6 transition tunnels
+// (Teredo, ISATAP, 6to4, IP-HTTPS) are skipped.
 func pickEgress(routes []routeEntry, exclude uint64) (routeEntry, bool) {
 	var best routeEntry
 	found := false
 	for _, r := range routes {
-		if r.PrefixLen != 0 || (exclude != 0 && r.LUID == exclude) {
+		if r.PrefixLen != 0 || r.Down || isTransitionTunnel(r.TunnelType) || (exclude != 0 && r.LUID == exclude) {
 			continue
 		}
 		if !found || r.RouteMetric+r.IfMetric < best.RouteMetric+best.IfMetric {

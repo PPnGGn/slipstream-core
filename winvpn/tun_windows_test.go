@@ -56,6 +56,7 @@ func TestTunStartWithoutAdministratorRightsFailsAndLeavesNothing(t *testing.T) {
 }
 
 func TestTunStopWhenNothingRuns(t *testing.T) {
+	skipIfElevated(t)
 	if err := newTunBackend().Stop(); err != nil {
 		t.Errorf("Stop with no tunnel: %v", err)
 	}

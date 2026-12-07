@@ -9,10 +9,34 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"syscall"
 
 	"github.com/tailscale/wf"
 	"golang.org/x/sys/windows"
 )
+
+// fwpEmptyEnum is FWP_E_... (0x80320033): "the enumeration template or
+// subscription will never match any objects". Windows returns it when the
+// filter enumeration is narrowed to a provider that has no filters, which is
+// exactly the state of the guard after it was released: the rules are gone and
+// only the provider and the sublayer remain.
+const fwpEmptyEnum = syscall.Errno(0x80320033)
+
+// rulesByProvider is RulesByProvider with an empty provider read as no rules.
+// Without this a released guard makes the next start fail: Windows refuses to
+// create the enumeration handle before a single rule is added.
+func rulesByProvider(sess *wf.Session, provider wf.ProviderID) ([]*wf.Rule, error) {
+	rules, err := sess.RulesByProvider(provider)
+	if err != nil && isNoFilter(err) {
+		return nil, nil
+	}
+	return rules, err
+}
+
+func isNoFilter(err error) bool {
+	var errno syscall.Errno
+	return errors.As(err, &errno) && errno == fwpEmptyEnum
+}
 
 // The guard is the part of the kill switch that survives the service.
 //
@@ -74,18 +98,19 @@ func guardRuleID(name string, i int) wf.RuleID {
 }
 
 // installGuard puts the persistent guard into the system, or adopts the one an
-// earlier run left. It is safe to call when the guard is already there: the
-// provider, the sublayer and the rules are found by their fixed ids, and only
-// what is missing is added. Nothing is removed before the new rules are in, so
-// the traffic is never let out in between.
-func installGuard(opts TunOptions) (*guard, error) {
+// earlier run left (adopted reports whether a guard was already present). It is
+// safe to call when the guard is already there: the provider, the sublayer and
+// the rules are found by their fixed ids, and only what is missing is added.
+// Nothing is removed before the new rules are in, so the traffic is never let
+// out in between.
+func installGuard(opts TunOptions) (g *guard, adopted bool, err error) {
 	exe, err := os.Executable()
 	if err != nil {
-		return nil, fmt.Errorf("find our own program: %w", err)
+		return nil, false, fmt.Errorf("find our own program: %w", err)
 	}
 	appID, err := wf.AppID(exe)
 	if err != nil {
-		return nil, fmt.Errorf("identify our own program to the firewall: %w", err)
+		return nil, false, fmt.Errorf("identify our own program to the firewall: %w", err)
 	}
 
 	sess, err := wf.New(&wf.Options{
@@ -94,14 +119,14 @@ func installGuard(opts TunOptions) (*guard, error) {
 		Dynamic:     false,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("open the Windows Filtering Platform for the guard (needs administrator rights): %w", err)
+		return nil, false, fmt.Errorf("open the Windows Filtering Platform for the guard (needs administrator rights): %w", err)
 	}
-	g := &guard{sess: sess}
+	g = &guard{sess: sess}
 
 	providers, err := sess.Providers()
 	if err != nil {
 		_ = g.Close()
-		return nil, fmt.Errorf("read the providers of the firewall: %w", err)
+		return nil, false, fmt.Errorf("read the providers of the firewall: %w", err)
 	}
 	haveProvider := false
 	for _, p := range providers {
@@ -118,14 +143,14 @@ func installGuard(opts TunOptions) (*guard, error) {
 		})
 		if err != nil && !errors.Is(err, windows.ERROR_ALREADY_EXISTS) {
 			_ = g.Close()
-			return nil, fmt.Errorf("add the guard provider: %w", err)
+			return nil, false, fmt.Errorf("add the guard provider: %w", err)
 		}
 	}
 
 	sublayers, err := sess.Sublayers()
 	if err != nil {
 		_ = g.Close()
-		return nil, fmt.Errorf("read the sublayers of the firewall: %w", err)
+		return nil, false, fmt.Errorf("read the sublayers of the firewall: %w", err)
 	}
 	haveSublayer := false
 	for _, sl := range sublayers {
@@ -144,15 +169,16 @@ func installGuard(opts TunOptions) (*guard, error) {
 		})
 		if err != nil && !errors.Is(err, windows.ERROR_ALREADY_EXISTS) {
 			_ = g.Close()
-			return nil, fmt.Errorf("add the guard sublayer: %w", err)
+			return nil, false, fmt.Errorf("add the guard sublayer: %w", err)
 		}
 	}
 
-	existing, err := sess.RulesByProvider(guardProvider)
+	existing, err := rulesByProvider(sess, guardProvider)
 	if err != nil {
 		_ = g.Close()
-		return nil, fmt.Errorf("read the guard rules: %w", err)
+		return nil, false, fmt.Errorf("read the guard rules: %w", err)
 	}
+	adopted = haveProvider || haveSublayer || len(existing) > 0
 	have := make(map[wf.RuleID]bool, len(existing))
 	for _, r := range existing {
 		have[r.ID] = true
@@ -168,7 +194,7 @@ func installGuard(opts TunOptions) (*guard, error) {
 		})
 		if err != nil {
 			_ = g.Close()
-			return nil, err
+			return nil, false, err
 		}
 		for _, wr := range rules {
 			wr.Sublayer, wr.Provider, wr.Persistent = guardSublayer, guardProvider, true
@@ -178,7 +204,7 @@ func installGuard(opts TunOptions) (*guard, error) {
 			}
 			if err := sess.AddRule(wr); err != nil {
 				_ = g.Close()
-				return nil, fmt.Errorf("add the guard rule %q: %w", wr.Name, err)
+				return nil, false, fmt.Errorf("add the guard rule %q: %w", wr.Name, err)
 			}
 		}
 	}
@@ -188,7 +214,7 @@ func installGuard(opts TunOptions) (*guard, error) {
 			_ = sess.DeleteRule(id)
 		}
 	}
-	return g, nil
+	return g, adopted, nil
 }
 
 // releaseGuard takes the persistent guard down: every rule of the provider, the
@@ -213,7 +239,7 @@ func releaseGuard() error {
 		}
 	}
 
-	rules, err := sess.RulesByProvider(guardProvider)
+	rules, err := rulesByProvider(sess, guardProvider)
 	if err != nil {
 		return fmt.Errorf("read the guard rules: %w", err)
 	}

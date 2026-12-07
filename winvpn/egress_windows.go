@@ -121,6 +121,12 @@ func readDefaultRoutes(family winipcfg.AddressFamily) ([]routeEntry, error) {
 			continue
 		}
 		entry := routeEntry{LUID: uint64(r.InterfaceLUID), IfIndex: r.InterfaceIndex, RouteMetric: r.Metric}
+		if iface, err := r.InterfaceLUID.Interface(); err == nil {
+			entry.Down = iface.OperStatus != winipcfg.IfOperStatusUp
+			entry.TunnelType = uint32(iface.TunnelType)
+		} else {
+			entry.Down = true
+		}
 		if ipif, err := r.InterfaceLUID.IPInterface(family); err == nil {
 			entry.IfMetric = ipif.Metric
 		}

@@ -135,6 +135,9 @@ type StatusInfo struct {
 	ListenAddr         string `json:"listenAddr,omitempty"`
 	Error              string `json:"error,omitempty"`
 	ConnectedAtEpochMs int64  `json:"connectedAtEpochMs,omitempty"`
+	// KillSwitch reports whether the session (or the persistent guard holding
+	// traffic while blocked/recovering) has the kill switch active.
+	KillSwitch bool `json:"killSwitch,omitempty"`
 }
 
 // TrafficInfo is the data of a "traffic" event, once a second while connected.

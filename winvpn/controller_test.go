@@ -580,16 +580,23 @@ func TestControllerStartFromBlockedReconnectsWithoutStopping(t *testing.T) {
 
 // A Start while blocked may carry other choices: the tunnel is rebuilt with them
 // in place, not stopped first (the backend moves its rules and its guard under
-// the held traffic).
+// the held traffic), and turning the kill switch off forgets the kept session.
 func TestControllerStartFromBlockedAppliesNewOptions(t *testing.T) {
-	tun := &fakeTun{restartErr: errBoom}
-	c, _ := newTestController(newFakeEngine(), tun, WithReconnectBackoff(func(int) time.Duration { return time.Hour }))
+	tun, store := &fakeTun{restartErr: errBoom}, &fakeStore{}
+	c, _ := newTestController(newFakeEngine(), tun, WithSessionStore(store),
+		WithReconnectBackoff(func(int) time.Duration { return time.Hour }))
 	t.Cleanup(func() { _ = c.Close() })
 	if _, err := c.Start(tunParams(true)); err != nil {
 		t.Fatal(err)
 	}
+	if !c.Status().KillSwitch || !store.kept() {
+		t.Fatalf("status = %+v, kept = %v; want killSwitch reported and session kept", c.Status(), store.kept())
+	}
 	c.OnTunnelLost("gone")
 	waitForState(t, c, StateBlocked)
+	if !c.Status().KillSwitch {
+		t.Errorf("blocked status = %+v, want killSwitch true", c.Status())
+	}
 
 	tun.setRestartErr(nil)
 	if _, err := c.Start(tunParams(false)); err != nil {
@@ -607,8 +614,11 @@ func TestControllerStartFromBlockedAppliesNewOptions(t *testing.T) {
 	if n := tun.restarts(); n == 0 {
 		t.Error("Start while blocked did not restart the tunnel")
 	}
-	if got := c.Status().State; got != StateConnected {
-		t.Errorf("state = %q, want connected", got)
+	if st := c.Status(); st.State != StateConnected || st.KillSwitch {
+		t.Errorf("status = %+v, want connected with killSwitch false", st)
+	}
+	if store.kept() {
+		t.Error("the protected session stayed on disk after reconnecting with the kill switch off")
 	}
 }
 

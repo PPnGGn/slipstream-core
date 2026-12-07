@@ -70,6 +70,24 @@ func TestPickEgressTieKeepsTheFirst(t *testing.T) {
 	}
 }
 
+func TestPickEgressSkipsDownAdaptersAndTransitionTunnels(t *testing.T) {
+	routes := []routeEntry{
+		{LUID: 1, IfIndex: 10, PrefixLen: 0, IfMetric: 1, Down: true},
+		{LUID: 2, IfIndex: 11, PrefixLen: 0, IfMetric: 2, TunnelType: tunnelTypeTeredo},
+		{LUID: 3, IfIndex: 12, PrefixLen: 0, IfMetric: 3, TunnelType: tunnelTypeISATAP},
+		{LUID: 4, IfIndex: 13, PrefixLen: 0, IfMetric: 4, TunnelType: tunnelType6to4},
+		{LUID: 5, IfIndex: 14, PrefixLen: 0, IfMetric: 5, TunnelType: tunnelTypeIPHTTPS},
+		{LUID: 6, IfIndex: 15, PrefixLen: 0, IfMetric: 50},
+	}
+	got, ok := pickEgress(routes, 0)
+	if !ok || got.IfIndex != 15 {
+		t.Errorf("pickEgress = %+v, %v; want interface 15 (the real up adapter)", got, ok)
+	}
+	if _, ok := pickEgress(routes[:5], 0); ok {
+		t.Error("pickEgress chose a down or transition-tunnel adapter when no real adapter was up")
+	}
+}
+
 // IP_UNICAST_IF takes the index of the interface in network byte order, which is
 // not what every other option wants: IPV6_UNICAST_IF takes it as it is.
 func TestIPv4InterfaceOptionIsInNetworkByteOrder(t *testing.T) {
