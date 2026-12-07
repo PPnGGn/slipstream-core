@@ -4,28 +4,10 @@ package winvpn
 
 import (
 	"fmt"
-	"syscall"
 	"testing"
 
 	"github.com/tailscale/wf"
 )
-
-// A released guard leaves its provider without a single filter, and Windows
-// refuses to enumerate that: the error means "no rules", not "broken".
-func TestIsNoFilterReadsTheEmptyProviderAsNoRules(t *testing.T) {
-	if !isNoFilter(syscall.Errno(0x80320033)) {
-		t.Fatal("the empty enumeration error is not recognized")
-	}
-	if !isNoFilter(fmt.Errorf("read the guard rules: %w", syscall.Errno(0x80320033))) {
-		t.Fatal("a wrapped empty enumeration error is not recognized")
-	}
-	if isNoFilter(syscall.Errno(5)) {
-		t.Fatal("an access error is taken for an empty provider")
-	}
-	if isNoFilter(nil) {
-		t.Fatal("nil is taken for an error")
-	}
-}
 
 // The guard meets its own rules after a crash by their ids: it must not add a
 // second set beside them. So the ids are fixed from one run to the next, and no

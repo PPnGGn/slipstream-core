@@ -15,27 +15,89 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// fwpEmptyEnum is FWP_E_... (0x80320033): "the enumeration template or
-// subscription will never match any objects". Windows returns it when the
-// filter enumeration is narrowed to a provider that has no filters, which is
-// exactly the state of the guard after it was released: the rules are gone and
-// only the provider and the sublayer remain.
-const fwpEmptyEnum = syscall.Errno(0x80320033)
+// The errors of the Windows Filtering Platform (FWP_E_*). They are codes of
+// their own: windows.ERROR_NOT_FOUND and its like never match them.
+const (
+	fwpFilterNotFound   = syscall.Errno(0x80320003)
+	fwpProviderNotFound = syscall.Errno(0x80320005)
+	fwpSublayerNotFound = syscall.Errno(0x80320007)
+	fwpNotFound         = syscall.Errno(0x80320008)
+	fwpAlreadyExists    = syscall.Errno(0x80320009)
+	fwpInUse            = syscall.Errno(0x8032000A)
+)
 
-// rulesByProvider is RulesByProvider with an empty provider read as no rules.
-// Without this a released guard makes the next start fail: Windows refuses to
-// create the enumeration handle before a single rule is added.
-func rulesByProvider(sess *wf.Session, provider wf.ProviderID) ([]*wf.Rule, error) {
-	rules, err := sess.RulesByProvider(provider)
-	if err != nil && isNoFilter(err) {
-		return nil, nil
-	}
-	return rules, err
+// notThere says that what was to be deleted does not exist.
+func notThere(err error) bool {
+	return errors.Is(err, fwpFilterNotFound) || errors.Is(err, fwpProviderNotFound) ||
+		errors.Is(err, fwpSublayerNotFound) || errors.Is(err, fwpNotFound) ||
+		errors.Is(err, windows.ERROR_NOT_FOUND)
 }
 
-func isNoFilter(err error) bool {
-	var errno syscall.Errno
-	return errors.As(err, &errno) && errno == fwpEmptyEnum
+// alreadyThere says that what was to be added is in the system.
+func alreadyThere(err error) bool {
+	return errors.Is(err, fwpAlreadyExists) || errors.Is(err, windows.ERROR_ALREADY_EXISTS)
+}
+
+// guardObjects names what a release removes.
+type guardObjects struct {
+	provider wf.ProviderID
+	sublayer wf.SublayerID
+	rules    []wf.RuleID // every id a rule of the guard can have
+}
+
+func (g guardObjects) owns(r *wf.Rule) bool {
+	return r.Sublayer == g.sublayer || r.Provider == g.provider
+}
+
+// theGuard is the guard of this service.
+func theGuard() guardObjects {
+	set := guardObjects{provider: guardProvider, sublayer: guardSublayer}
+	seen := map[wf.RuleID]bool{}
+	for _, ipv6 := range []bool{false, true} {
+		// No program is named: only the ids are wanted, and they do not depend
+		// on it. The plan is fixed, so building it cannot fail here.
+		rules, err := guardRuleSet(ipv6, "")
+		if err != nil {
+			continue
+		}
+		for _, r := range rules {
+			if !seen[r.ID] {
+				seen[r.ID] = true
+				set.rules = append(set.rules, r.ID)
+			}
+		}
+	}
+	return set
+}
+
+// guardRuleSet is the guard as filters: the rules of planGuard, one per layer,
+// with ids that are the same every time (guardRuleID).
+func guardRuleSet(ipv6 bool, appID string) ([]*wf.Rule, error) {
+	var out []*wf.Rule
+	for _, r := range planGuard(ipv6) {
+		layer := 0
+		rules, err := toWFRulesWithID(r, 0, appID, func() (wf.RuleID, error) {
+			id := guardRuleID(r.Name, layer)
+			layer++
+			return id, nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		for _, wr := range rules {
+			wr.Sublayer, wr.Provider, wr.Persistent = guardSublayer, guardProvider, true
+			out = append(out, wr)
+		}
+	}
+	return out, nil
+}
+
+// guardFirewall is what a release needs of the firewall (*wf.Session).
+type guardFirewall interface {
+	Rules() ([]*wf.Rule, error)
+	DeleteRule(wf.RuleID) error
+	DeleteSublayer(wf.SublayerID) error
+	DeleteProvider(wf.ProviderID) error
 }
 
 // The guard is the part of the kill switch that survives the service.
@@ -141,7 +203,7 @@ func installGuard(opts TunOptions) (g *guard, adopted bool, err error) {
 			Description: "Holds the traffic while the Slipstream service is not running",
 			Persistent:  true,
 		})
-		if err != nil && !errors.Is(err, windows.ERROR_ALREADY_EXISTS) {
+		if err != nil && !alreadyThere(err) {
 			_ = g.Close()
 			return nil, false, fmt.Errorf("add the guard provider: %w", err)
 		}
@@ -167,51 +229,38 @@ func installGuard(opts TunOptions) (g *guard, adopted bool, err error) {
 			Persistent:  true,
 			Weight:      guardSublayerWeight,
 		})
-		if err != nil && !errors.Is(err, windows.ERROR_ALREADY_EXISTS) {
+		if err != nil && !alreadyThere(err) {
 			_ = g.Close()
 			return nil, false, fmt.Errorf("add the guard sublayer: %w", err)
 		}
 	}
+	adopted = haveProvider || haveSublayer
 
-	existing, err := rulesByProvider(sess, guardProvider)
+	rules, err := guardRuleSet(opts.IPv6, appID)
 	if err != nil {
 		_ = g.Close()
-		return nil, false, fmt.Errorf("read the guard rules: %w", err)
+		return nil, false, err
 	}
-	adopted = haveProvider || haveSublayer || len(existing) > 0
-	have := make(map[wf.RuleID]bool, len(existing))
-	for _, r := range existing {
-		have[r.ID] = true
-	}
-
 	wanted := map[wf.RuleID]bool{}
-	for _, r := range planGuard(opts.IPv6) {
-		layer := 0
-		rules, err := toWFRulesWithID(r, 0, appID, func() (wf.RuleID, error) {
-			id := guardRuleID(r.Name, layer)
-			layer++
-			return id, nil
-		})
-		if err != nil {
+	for _, wr := range rules {
+		wanted[wr.ID] = true
+		// A rule left by an earlier run is the same rule: the id says so.
+		if err := sess.AddRule(wr); err != nil && !alreadyThere(err) {
 			_ = g.Close()
-			return nil, false, err
-		}
-		for _, wr := range rules {
-			wr.Sublayer, wr.Provider, wr.Persistent = guardSublayer, guardProvider, true
-			wanted[wr.ID] = true
-			if have[wr.ID] {
-				continue
-			}
-			if err := sess.AddRule(wr); err != nil {
-				_ = g.Close()
-				return nil, false, fmt.Errorf("add the guard rule %q: %w", wr.Name, err)
-			}
+			return nil, false, fmt.Errorf("add the guard rule %q: %w", wr.Name, err)
 		}
 	}
-	// Rules of an older layout go, but only after the new ones are in.
-	for id := range have {
+	// Rules the guard no longer has go, but only after the new ones are in: the
+	// ids of the other layout by name, an older version's by listing.
+	for _, id := range theGuard().rules {
 		if !wanted[id] {
 			_ = sess.DeleteRule(id)
+		}
+	}
+	listed, _ := sess.Rules()
+	for _, r := range listed {
+		if theGuard().owns(r) && !wanted[r.ID] {
+			_ = sess.DeleteRule(r.ID)
 		}
 	}
 	return g, adopted, nil
@@ -230,8 +279,28 @@ func guardInSystem() bool {
 		return false
 	}
 	defer sess.Close()
-	rules, err := rulesByProvider(sess, guardProvider)
-	return err == nil && len(rules) > 0
+	set := theGuard()
+	listed, err := sess.Rules()
+	if err == nil {
+		for _, r := range listed {
+			if set.owns(r) {
+				return true
+			}
+		}
+		return false
+	}
+	// The filters cannot be listed: the sublayer, which a release removes, says
+	// whether there was one.
+	sublayers, err := sess.Sublayers()
+	if err != nil {
+		return false
+	}
+	for _, sl := range sublayers {
+		if sl.ID == set.sublayer {
+			return true
+		}
+	}
+	return false
 }
 
 // releaseGuard takes the persistent guard down: every rule of the provider, the
@@ -248,44 +317,36 @@ func releaseGuard() error {
 		return fmt.Errorf("open the Windows Filtering Platform to release the guard (needs administrator rights): %w", err)
 	}
 	defer sess.Close()
+	return releaseGuardFrom(sess, theGuard())
+}
 
-	var firstErr error
-	keep := func(err error) {
-		if err != nil && !errors.Is(err, windows.ERROR_NOT_FOUND) && firstErr == nil {
-			firstErr = err
+// releaseGuardFrom deletes everything by its key, so that nothing has to be
+// found first. Listing the filters only adds the rules no id is known for. The
+// error names every object that stayed.
+func releaseGuardFrom(fw guardFirewall, set guardObjects) error {
+	var failed []error
+	remove := func(err error, what string, args ...any) {
+		if err != nil && !notThere(err) {
+			failed = append(failed, fmt.Errorf("delete "+what+": %w", append(args, err)...))
 		}
 	}
 
-	rules, err := rulesByProvider(sess, guardProvider)
-	if err != nil {
-		return fmt.Errorf("read the guard rules: %w", err)
+	for _, id := range set.rules {
+		remove(fw.DeleteRule(id), "the guard rule %v", windows.GUID(id))
 	}
-	for _, r := range rules {
-		keep(sess.DeleteRule(r.ID))
-	}
-
-	sublayers, err := sess.Sublayers(guardProvider)
-	if err != nil {
-		keep(err)
-	} else {
-		for _, sl := range sublayers {
-			if sl.ID == guardSublayer {
-				keep(sess.DeleteSublayer(sl.ID))
-			}
+	listed, listErr := fw.Rules()
+	for _, r := range listed {
+		if set.owns(r) {
+			remove(fw.DeleteRule(r.ID), "the guard rule %q (%v)", r.Name, windows.GUID(r.ID))
 		}
 	}
+	remove(fw.DeleteSublayer(set.sublayer), "the guard sublayer")
+	remove(fw.DeleteProvider(set.provider), "the guard provider")
 
-	providers, err := sess.Providers()
-	if err != nil {
-		keep(err)
-	} else {
-		for _, p := range providers {
-			if p.ID == guardProvider {
-				keep(sess.DeleteProvider(p.ID))
-			}
-		}
+	if len(failed) > 0 && listErr != nil {
+		failed = append(failed, fmt.Errorf("the filters could not be listed: %w", listErr))
 	}
-	return firstErr
+	return errors.Join(failed...)
 }
 
 // ReleaseKillSwitch is the emergency way out: it removes the persistent guard

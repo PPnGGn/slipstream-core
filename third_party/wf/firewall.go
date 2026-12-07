@@ -663,31 +663,6 @@ func (s *Session) Rules() ([]*Rule, error) { // TODO: support filter settings
 	}
 }
 
-// RulesByProvider returns only the rules owned by provider. It is the same
-// enumeration as Rules, narrowed by the provider, so a caller that owns one
-// provider does not have to read every rule of the system.
-func (s *Session) RulesByProvider(provider ProviderID) ([]*Rule, error) {
-	tpl := &fwpmFilterEnumTemplate0{ProviderKey: &provider}
-
-	var enum windows.Handle
-	if err := fwpmFilterCreateEnumHandle0(s.handle, tpl, &enum); err != nil {
-		return nil, err
-	}
-	defer fwpmFilterDestroyEnumHandle0(s.handle, enum)
-
-	var ret []*Rule
-	for {
-		rules, err := s.getRulePage(enum)
-		if err != nil {
-			return nil, err
-		}
-		if len(rules) == 0 {
-			return ret, nil
-		}
-		ret = append(ret, rules...)
-	}
-}
-
 func (s *Session) getRulePage(enum windows.Handle) ([]*Rule, error) {
 	const pageSize = 100
 	var (
