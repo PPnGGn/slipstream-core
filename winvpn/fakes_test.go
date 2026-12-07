@@ -83,6 +83,14 @@ type fakeTun struct {
 	restartCalls int
 	gotOpts      TunOptions
 	gotConfig    string
+	// holding is what Holding answers: whether blocking rules are in place.
+	holding bool
+}
+
+func (t *fakeTun) Holding() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.holding
 }
 
 func (t *fakeTun) Start(configJson, assetDir string, opts TunOptions) error {

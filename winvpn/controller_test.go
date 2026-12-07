@@ -249,6 +249,25 @@ func TestControllerFailedTunStartIsAnError(t *testing.T) {
 	}
 }
 
+// The app shows "traffic blocked" on the word of KillSwitch, so a failed start
+// must say it only when blocking rules really are in place. Trying twice does
+// not put any there by itself.
+func TestControllerFailedTunStartSaysWhetherTheTrafficIsHeld(t *testing.T) {
+	for _, holding := range []bool{false, true} {
+		tun := &fakeTun{startErr: errBoom, restartErr: errBoom, holding: holding}
+		c, _ := newTestController(newFakeEngine(), tun)
+		for attempt := 1; attempt <= 2; attempt++ {
+			if _, err := c.Start(tunParams(true)); err == nil {
+				t.Fatal("Start succeeded")
+			}
+			if got := c.Status(); got.State != StateError || got.KillSwitch != holding {
+				t.Errorf("holding %t, attempt %d: status = %+v", holding, attempt, got)
+			}
+		}
+		_ = c.Close()
+	}
+}
+
 // A tunnel that failed to start may have put the guard into the system. Stop is
 // the only thing that takes it down, and it works without a running session.
 func TestControllerStopAfterFailedTunStartReleasesTheGuard(t *testing.T) {

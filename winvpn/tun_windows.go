@@ -240,6 +240,18 @@ func (b *tunBackend) Restart(configJson, assetDir string, opts TunOptions) error
 	return nil
 }
 
+// Holding says whether blocking rules are in the system: ours with the kill
+// switch on, or the persistent guard, which may be a dead service's that this
+// one has not adopted.
+func (b *tunBackend) Holding() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.g != nil || (b.fw != nil && b.fw.opts.KillSwitch) {
+		return true
+	}
+	return guardInSystem()
+}
+
 // Stop takes the tunnel down. Stopping the core closes the adapter, and an
 // adapter that is gone takes its address, its DNS and its routes with it: there
 // is nothing to undo one by one. The dynamic rules of the session go, then the

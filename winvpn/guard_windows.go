@@ -217,6 +217,23 @@ func installGuard(opts TunOptions) (g *guard, adopted bool, err error) {
 	return g, adopted, nil
 }
 
+// guardInSystem says whether the rules of the persistent guard are there. A
+// firewall that cannot be read (no administrator rights, where no guard could
+// have been installed by us either) counts as none.
+func guardInSystem() bool {
+	sess, err := wf.New(&wf.Options{
+		Name:        "Slipstream VPN guard",
+		Description: "Looks for the guard of the Slipstream service",
+		Dynamic:     true,
+	})
+	if err != nil {
+		return false
+	}
+	defer sess.Close()
+	rules, err := rulesByProvider(sess, guardProvider)
+	return err == nil && len(rules) > 0
+}
+
 // releaseGuard takes the persistent guard down: every rule of the provider, the
 // sublayer and the provider itself. It is what an explicit Stop does, and what
 // the `release` command does when the service cannot start. Safe when there is

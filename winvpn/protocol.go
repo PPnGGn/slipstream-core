@@ -185,4 +185,8 @@ type Tun interface {
 	// the new one does not leak.
 	Restart(configJson, assetDir string, opts TunOptions) error
 	Stop() error
+	// Holding says whether rules that block the traffic outside a tunnel are in
+	// the system now: the session's own with the kill switch on, or the
+	// persistent guard, also one a dead service left.
+	Holding() bool
 }

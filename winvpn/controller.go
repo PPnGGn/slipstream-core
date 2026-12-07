@@ -216,7 +216,9 @@ func (c *Controller) Start(p StartParams) (string, error) {
 		err = c.tun.Start(p.ConfigJSON, c.assetDir, opts)
 	}
 	if err != nil {
-		held := p.Mode == ModeTun && (prevKillSwitch || (tunCalled && killSwitch))
+		// Asked, not guessed: a failed start leaves blocking rules behind only
+		// sometimes, and the app tells the user "traffic blocked" on this word.
+		held := p.Mode == ModeTun && c.tun.Holding()
 		c.setStatus(StatusInfo{State: StateError, Mode: p.Mode, Error: err.Error(), KillSwitch: held})
 		return "", err
 	}
