@@ -161,6 +161,14 @@ func TestPipeCarriesTheProtocol(t *testing.T) {
 
 // openPair connects a client to a new pipe and returns the server's end.
 func openPair(t *testing.T) (server net.Conn) {
+	return openPairWith(t, DialPipe)
+}
+
+func openPairForGeoImport(t *testing.T) (server net.Conn) {
+	return openPairWith(t, DialPipeForGeoImport)
+}
+
+func openPairWith(t *testing.T, dial func(string, time.Duration) (net.Conn, error)) (server net.Conn) {
 	t.Helper()
 	name := uniquePipe()
 	l, err := ListenPipe(name)
@@ -177,9 +185,9 @@ func openPair(t *testing.T) (server net.Conn) {
 		}
 		accepted <- c
 	}()
-	client, err := DialPipe(name, 5*time.Second)
+	client, err := dial(name, 5*time.Second)
 	if err != nil {
-		t.Fatalf("DialPipe: %v", err)
+		t.Fatalf("dial pipe: %v", err)
 	}
 	t.Cleanup(func() { _ = client.Close() })
 	server, ok := <-accepted
@@ -223,7 +231,7 @@ func TestImporterReadsAsTheClientAndWritesAsTheService(t *testing.T) {
 	writeFile(t, src, "geosite.dat", "the site base")
 	writeFile(t, src, "geoip.dat", "the ip base")
 
-	names, err := NewGeoImporter(dst).Import(openPair(t), src)
+	names, err := NewGeoImporter(dst).Import(openPairForGeoImport(t), src)
 	if err != nil {
 		t.Fatalf("Import: %v", err)
 	}
@@ -236,7 +244,7 @@ func TestImporterReadsAsTheClientAndWritesAsTheService(t *testing.T) {
 }
 
 func TestImporterReportsWhatTheClientCannotOpen(t *testing.T) {
-	if _, err := NewGeoImporter(t.TempDir()).Import(openPair(t), t.TempDir()); err == nil {
+	if _, err := NewGeoImporter(t.TempDir()).Import(openPairForGeoImport(t), t.TempDir()); err == nil {
 		t.Error("an empty folder was imported")
 	}
 }
@@ -264,7 +272,7 @@ func TestImporterLeavesNoImpersonationBehind(t *testing.T) {
 	before := user()
 	src := t.TempDir()
 	writeFile(t, src, "geosite.dat", "x")
-	if _, err := NewGeoImporter(t.TempDir()).Import(openPair(t), src); err != nil {
+	if _, err := NewGeoImporter(t.TempDir()).Import(openPairForGeoImport(t), src); err != nil {
 		t.Fatal(err)
 	}
 	if after := user(); after != before {

@@ -30,6 +30,13 @@ func TestRedactDestinations(t *testing.T) {
 		{"xray ipv6 with zone id", `dial tcp:[fe80::1%en0]:443 > failed`, `dial tcp:<addr> > failed`},
 		{"dns lookup bare domain", `lookup secret.example on 8.8.8.8:53: no such host`, `lookup <addr> on <addr>: no such host`},
 		{"x509 cert hostnames", `tls: failed to verify certificate: x509: certificate is valid for *.cdn.example, not secret.example`, `tls: failed to verify certificate: x509: certificate is valid for <addr>`},
+		{"underscore srv hostname with port", `dial _sip._tcp.secret.example:5060: refused`, `dial <addr>: refused`},
+		{"underscore srv lookup", `lookup _dmarc.secret.example: no such host`, `lookup <addr>: no such host`},
+		{"bare domain after address", `dial tcp: address secret.example: missing port in address`, `dial tcp: address <addr>: missing port in address`},
+		{"bare domain after for host", `tls: handshake failed for host secret.example`, `tls: handshake failed for host <addr>`},
+		{"bare domain after resolve", `failed to resolve secret.example: timeout`, `failed to resolve <addr>: timeout`},
+		{"http+unix url", `Post "http+unix:///var/run/secret.sock/api": EOF`, `Post "http+unix://<addr>": EOF`},
+		{"unix socket destination", `dial unix:/tmp/private/app.sock: permission denied`, `dial unix:<addr>: permission denied`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

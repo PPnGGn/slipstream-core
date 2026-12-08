@@ -5,7 +5,6 @@ import (
 	t2score "github.com/xjasonlyu/tun2socks/v2/core"
 	"github.com/xjasonlyu/tun2socks/v2/core/device"
 	"github.com/xjasonlyu/tun2socks/v2/core/device/fdbased"
-	"github.com/xjasonlyu/tun2socks/v2/core/device/iobased"
 	"github.com/xjasonlyu/tun2socks/v2/core/option"
 	"github.com/xjasonlyu/tun2socks/v2/proxy"
 	"github.com/xjasonlyu/tun2socks/v2/proxy/reject"
@@ -14,6 +13,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"io"
 	"os"
+	"runtime"
 	"runtime/debug"
 	"strconv"
 	"sync"
@@ -104,7 +104,7 @@ func startStack(link stack.LinkEndpoint, px proxy.Proxy, opts ...option.Option) 
 
 	st, err := t2score.CreateStack(&t2score.Config{
 		LinkEndpoint:     link,
-		TransportHandler: transportHandler{tunnel.T()},
+		TransportHandler: transportHandler{tunnel: tunnel.T(), gen: sessionGen.Load()},
 		Options:          opts,
 	})
 	if err != nil {
@@ -147,6 +147,7 @@ func reportTunnelLost(reason string) {
 	h := tunnelHandler
 	tunnelHandlerMu.Unlock()
 	if h != nil {
+		defer func() { _ = recover() }()
 		h.OnTunnelLost(reason)
 	}
 }
@@ -177,15 +178,22 @@ func DropTun() error {
 	if active == nil {
 		return fmt.Errorf("drop tun: no tunnel is running")
 	}
-	active.device.Close()
+	active.closeDevice()
 	return nil
 }
 
 // --- fd-based path (Android) -------------------------------------------------
 
 type fdTunnel struct {
-	device device.Device
-	stack  *stack.Stack
+	device    device.Device
+	stack     *stack.Stack
+	closeOnce sync.Once
+}
+
+func (t *fdTunnel) closeDevice() {
+	t.closeOnce.Do(func() {
+		t.device.Close()
+	})
 }
 
 // openTunDevice wraps the TUN descriptor fd in a packet device. Offset 0:
@@ -264,13 +272,19 @@ func startTunDevice(dev device.Device) error {
 // tunnel. The caller holds fdMu and has checked that no tunnel runs. When the
 // stack cannot be built the device is closed.
 func attachDevice(dev device.Device, px proxy.Proxy) error {
+	attached := false
+	defer func() {
+		if !attached {
+			dev.Close()
+		}
+	}()
 	st, err := startStack(dev, px)
 	if err != nil {
-		dev.Close()
 		return err
 	}
 	active := &fdTunnel{device: dev, stack: st}
 	fdActive = active
+	attached = true
 	go watchTunnel(
 		dev.Wait,
 		func() bool {
@@ -296,7 +310,7 @@ func stopTun() {
 	fdMu.Unlock()
 
 	if active != nil {
-		active.device.Close()
+		active.closeDevice()
 		active.stack.Close()
 		// The app calls this on its main thread: a read that does not return
 		// after the descriptor is closed must not hold it up.
@@ -321,7 +335,7 @@ func closeRelayedConns() {
 // --- io-based path (iOS) -----------------------------------------------------
 
 type ioTunnel struct {
-	endpoint *iobased.Endpoint
+	endpoint *iosLinkEndpoint
 	stack    *stack.Stack
 }
 
@@ -343,19 +357,26 @@ func startTunIO(rw io.ReadWriter) error {
 		return fmt.Errorf("start tun: xray is not running")
 	}
 
-	ep, err := iobased.New(rw, defaultMTU, 0)
+	ep, err := newIOSLinkEndpoint(rw, defaultMTU)
 	if err != nil {
 		return fmt.Errorf("failed to create io endpoint: %w", err)
 	}
 
+	attached := false
+	defer func() {
+		if !attached {
+			ep.Close()
+		}
+	}()
+
 	st, err := startStack(ep, px, tcpBufferOptions()...)
 	if err != nil {
-		ep.Close()
 		return err
 	}
 
 	active := &ioTunnel{endpoint: ep, stack: st}
 	ioActive = active
+	attached = true
 	go watchTunnel(
 		ep.Wait,
 		func() bool {
@@ -373,27 +394,40 @@ func startTunIO(rw io.ReadWriter) error {
 
 func stopTunIO() {
 	ioMu.Lock()
-	defer ioMu.Unlock()
-
-	if ioActive == nil {
-		return
-	}
 	active := ioActive
 	ioActive = nil
+	ioMu.Unlock()
+
+	if active == nil {
+		return
+	}
 
 	active.stack.Close()
 	active.endpoint.Close()
-	waitWithTimeout("stopTunIO", active.endpoint.Wait, 2*time.Second)
-	waitWithTimeout("stopTunIO", active.stack.Wait, 2*time.Second)
+	// Wait for endpoint and stack concurrently under one shared 2 s budget
+	// instead of 2 s + 2 s sequentially.
+	waitAllWithTimeout("stopTunIO", 2*time.Second, active.endpoint.Wait, active.stack.Wait)
 	closeRelayedConns()
 }
 
 // waitWithTimeout runs wait and gives up after timeout, logging that what did
 // not finish. The goroutine that runs wait is left behind in that case.
 func waitWithTimeout(what string, wait func(), timeout time.Duration) {
+	waitAllWithTimeout(what, timeout, wait)
+}
+
+func waitAllWithTimeout(what string, timeout time.Duration, waits ...func()) {
 	done := make(chan struct{})
 	go func() {
-		wait()
+		var wg sync.WaitGroup
+		wg.Add(len(waits))
+		for _, w := range waits {
+			go func(fn func()) {
+				defer wg.Done()
+				fn()
+			}(w)
+		}
+		wg.Wait()
 		close(done)
 	}()
 	timer := time.NewTimer(timeout)
@@ -409,4 +443,76 @@ func waitWithTimeout(what string, wait func(), timeout time.Duration) {
 // while the GC runs, so call it off the main thread.
 func FreeMemory() {
 	debug.FreeOSMemory()
+}
+
+// FreeMemory2x runs two GC cycles and hands free pages back to the OS. The
+// second cycle flushes Go's sync.Pool victim cache (which survives a single GC)
+// so a stopped iOS session releases pooled buffers immediately before the next
+// Start().
+func FreeMemory2x() {
+	runtime.GC()
+	debug.FreeOSMemory()
+}
+
+var (
+	freeMemMu      sync.Mutex
+	freeMemRunning bool
+	freeMemPending bool
+	freeMemDouble  bool
+
+	// freeMemorySyncFn is a hook for unit tests to verify single-flight
+	// coalescing without triggering real GC pauses.
+	freeMemorySyncFn = func(double bool) {
+		if double {
+			FreeMemory2x()
+			return
+		}
+		FreeMemory()
+	}
+)
+
+// FreeMemoryAsync schedules a single-flight background FreeMemory pass.
+// Concurrent or repeated calls (e.g. rapid Stop / onTrimMemory) coalesce into
+// at most one running pass plus one pending pass instead of spawning a storm
+// of overlapping STW GCs.
+func FreeMemoryAsync() {
+	scheduleFreeMemory(false)
+}
+
+// FreeMemory2xAsync schedules a single-flight background FreeMemory2x pass
+// (2x GC + FreeOSMemory), used on iOS Stop().
+func FreeMemory2xAsync() {
+	scheduleFreeMemory(true)
+}
+
+func scheduleFreeMemory(double bool) {
+	freeMemMu.Lock()
+	if double {
+		freeMemDouble = true
+	}
+	if freeMemRunning {
+		freeMemPending = true
+		freeMemMu.Unlock()
+		return
+	}
+	freeMemRunning = true
+	runDouble := freeMemDouble
+	freeMemDouble = false
+	freeMemMu.Unlock()
+
+	go func() {
+		for {
+			freeMemorySyncFn(runDouble)
+			freeMemMu.Lock()
+			if !freeMemPending {
+				freeMemRunning = false
+				freeMemMu.Unlock()
+				return
+			}
+			freeMemPending = false
+			runDouble = freeMemDouble
+			freeMemDouble = false
+			freeMemMu.Unlock()
+		}
+	}()
 }

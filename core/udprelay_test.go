@@ -266,10 +266,179 @@ func TestRelayUDPSessionsAreCheap(t *testing.T) {
 
 	perSession := (after - before) / sessions
 	t.Logf("%d idle sessions: %d KB of heap each", sessions, perSession>>10)
-	// Two 64 KB buffers alone would be 128 KB. The fakes and channels of the
-	// test itself take a few KB each, hence the generous margin.
-	if perSession > 40<<10 {
-		t.Errorf("an idle UDP session costs %d KB of heap, want well under the 128 KB of two 64 KB buffers", perSession>>10)
+	// Two 64 KB buffers alone would be 128 KB. With 8 KB buffers and 2
+	// goroutines per session (plus test fakes/channels and -race overhead),
+	// each session stays well under 32 KB.
+	if perSession > 32<<10 {
+		t.Errorf("an idle UDP session costs %d KB of heap, want <= 32 KB", perSession>>10)
+	}
+}
+
+func TestRelayUDPUsesTwoGoroutinesPerSession(t *testing.T) {
+	const sessions = 40
+	runtime.GC()
+	before := runtime.NumGoroutine()
+	all := make([]*relayed, 0, sessions)
+	for range sessions {
+		all = append(all, startRelay(t, time.Minute))
+	}
+	time.Sleep(150 * time.Millisecond)
+	after := runtime.NumGoroutine()
+	for _, s := range all {
+		_ = s.app.Close()
+		_ = s.remote.Close()
+	}
+	for _, s := range all {
+		<-s.done
+	}
+	// startRelay spawns 1 goroutine for relayUDP, which spawns 1 child
+	// goroutine for the reverse direction = 2 goroutines per session.
+	delta := after - before
+	if delta > sessions*2+10 {
+		t.Errorf("goroutine delta = %d for %d sessions (want <= %d, i.e. 2 per session)", delta, sessions, sessions*2+10)
+	}
+}
+
+func TestRelayUDPCapDropsExcessSessions(t *testing.T) {
+	origCap := maxUDPSessions
+	maxUDPSessions = 3
+	t.Cleanup(func() { maxUDPSessions = origCap })
+
+	held := make([]*relayed, 0, 3)
+	for range 3 {
+		held = append(held, startRelay(t, 10*time.Second))
+	}
+	// Wait until all 3 sessions are active.
+	deadline := time.Now().Add(2 * time.Second)
+	for udpActiveSessions.Load() < 3 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if udpActiveSessions.Load() != 3 {
+		t.Fatalf("active sessions = %d, want 3", udpActiveSessions.Load())
+	}
+
+	// 4th session must be rejected immediately and its app conn closed.
+	extra := startRelay(t, 10*time.Second)
+	select {
+	case <-extra.done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("excess UDP session was not rejected at cap")
+	}
+	if !extra.app.isClosed() {
+		t.Error("rejected UDP session left app conn open")
+	}
+	for _, s := range held {
+		_ = s.app.Close()
+		<-s.done
+	}
+}
+
+func TestRelayUDPPort53ClampsIdleTimeout(t *testing.T) {
+	origDNS := dnsUDPTimeout
+	dnsUDPTimeout = 120 * time.Millisecond
+	t.Cleanup(func() { dnsUDPTimeout = origDNS })
+
+	// startRelay targets port 53; passing 10s must clamp to dnsUDPTimeout (120ms).
+	s := startRelay(t, 10*time.Second)
+	select {
+	case <-s.done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("port-53 DNS UDP session did not expire at clamped dnsUDPTimeout")
+	}
+}
+
+type blockingWritePacketConn struct {
+	*fakePacketConn
+	writeStarted chan struct{}
+}
+
+func (c *blockingWritePacketConn) WriteTo([]byte, net.Addr) (int, error) {
+	select {
+	case <-c.writeStarted:
+	default:
+		close(c.writeStarted)
+	}
+	<-c.closed
+	return 0, net.ErrClosed
+}
+
+func TestRelayUDPAbortsBlockedWriteToOnTimeout(t *testing.T) {
+	app := &fakeUDPConn{
+		fakePacketConn: newFakePacketConn(),
+		id: stack.TransportEndpointID{
+			LocalAddress:  tcpip.AddrFromSlice([]byte{1, 1, 1, 1}),
+			LocalPort:     443,
+			RemoteAddress: tcpip.AddrFromSlice([]byte{10, 0, 0, 2}),
+			RemotePort:    50001,
+		},
+	}
+	remote := &blockingWritePacketConn{
+		fakePacketConn: newFakePacketConn(),
+		writeStarted:   make(chan struct{}),
+	}
+	done := make(chan struct{})
+	go func() {
+		relayUDP(app, fakeProxy{remote: remote.fakePacketConn}, statistic.DefaultManager, 150*time.Millisecond)
+		close(done)
+	}()
+	// Wait: fakeProxy returns fakePacketConn; use custom proxy returning blockingWritePacketConn.
+	_ = app.Close()
+	<-done
+
+	app2 := &fakeUDPConn{
+		fakePacketConn: newFakePacketConn(),
+		id: stack.TransportEndpointID{
+			LocalAddress:  tcpip.AddrFromSlice([]byte{1, 1, 1, 1}),
+			LocalPort:     443,
+			RemoteAddress: tcpip.AddrFromSlice([]byte{10, 0, 0, 2}),
+			RemotePort:    50002,
+		},
+	}
+	remote2 := &blockingWritePacketConn{
+		fakePacketConn: newFakePacketConn(),
+		writeStarted:   make(chan struct{}),
+	}
+	done2 := make(chan struct{})
+	go func() {
+		relayUDP(app2, funcProxy{dialUDP: func(*M.Metadata) (net.PacketConn, error) { return remote2, nil }}, statistic.DefaultManager, 150*time.Millisecond)
+		close(done2)
+	}()
+	app2.in <- datagram{[]byte("trigger-block"), nil}
+	<-remote2.writeStarted
+
+	select {
+	case <-done2:
+	case <-time.After(2 * time.Second):
+		_ = remote2.Close()
+		t.Fatal("relayUDP stayed stuck in blocked WriteTo past timeout")
+	}
+}
+
+type funcProxy struct {
+	proxy.Proxy
+	dialUDP func(*M.Metadata) (net.PacketConn, error)
+}
+
+func (f funcProxy) DialUDP(md *M.Metadata) (net.PacketConn, error) { return f.dialUDP(md) }
+
+func TestIdlePacketConnClosePreventsTimerRearm(t *testing.T) {
+	inner := newFakePacketConn()
+	cancelled := 0
+	c := &idlePacketConn{
+		PacketConn: inner,
+		cancel:     func() { cancelled++ },
+	}
+	_ = c.Close()
+	_ = c.Close()
+	if cancelled != 1 {
+		t.Errorf("cancel called %d times, want 1", cancelled)
+	}
+	if err := c.SetReadDeadline(time.Now().Add(20 * time.Millisecond)); err == nil {
+		t.Error("SetReadDeadline after Close succeeded, want error")
+	}
+	time.Sleep(50 * time.Millisecond)
+	if c.expired.Load() {
+		t.Error("timer fired after Close()")
 	}
 }
 

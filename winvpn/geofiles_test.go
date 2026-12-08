@@ -3,7 +3,9 @@ package winvpn
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -152,5 +154,88 @@ func TestInstallGeoFilesKeepsTheOldFileWhenTheCopyFails(t *testing.T) {
 	got, _ := os.ReadFile(filepath.Join(dst, "geosite.dat"))
 	if string(got) != "old site" {
 		t.Errorf("the old file was replaced by %q", got)
+	}
+}
+
+func TestOpenGeoFilesRefusesUNCAndSymlinks(t *testing.T) {
+	for _, unc := range []string{`\\attacker\share\geo`, `//attacker/share/geo`, `\\?\UNC\attacker\share`} {
+		if files, err := openGeoFiles(unc); err == nil {
+			closeAll(files)
+			t.Errorf("openGeoFiles(%q) succeeded, want rejection of UNC/network path", unc)
+		}
+	}
+
+	if runtime.GOOS != "windows" {
+		dir := t.TempDir()
+		target := filepath.Join(t.TempDir(), "secret.dat")
+		if err := os.WriteFile(target, []byte("secret"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, filepath.Join(dir, "geosite.dat")); err != nil {
+			t.Fatal(err)
+		}
+		if files, err := openGeoFiles(dir); err == nil {
+			closeAll(files)
+			t.Error("openGeoFiles followed a symlink to a geo file")
+		}
+	}
+}
+
+func TestInstallGeoFilesConcurrentNoRace(t *testing.T) {
+	dst := t.TempDir()
+	var wg sync.WaitGroup
+	errs := make(chan error, 8)
+	for i := range 8 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			src := t.TempDir()
+			writeFile(t, src, "geosite.dat", strings.Repeat("s", 10+id))
+			writeFile(t, src, "geoip.dat", strings.Repeat("i", 10+id))
+			files, err := openGeoFiles(src)
+			if err != nil {
+				errs <- err
+				return
+			}
+			defer closeAll(files)
+			if _, err := installGeoFiles(dst, files); err != nil {
+				errs <- err
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent installGeoFiles error: %v", err)
+	}
+}
+
+func TestInstallGeoFilesRollsBackOnSecondRenameFailure(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("directory-in-place rename failure behavior is Unix-specific")
+	}
+	src, dst := t.TempDir(), t.TempDir()
+	writeFile(t, src, "geoip.dat", "new ip")
+	writeFile(t, src, "geosite.dat", "new site")
+	writeFile(t, dst, "geoip.dat", "old ip")
+	// Make renaming onto geosite.dat fail by putting a non-empty directory there.
+	blocker := filepath.Join(dst, "geosite.dat")
+	if err := os.Mkdir(blocker, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, blocker, "keep", "x")
+
+	files, err := openGeoFiles(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeAll(files)
+
+	if _, err := installGeoFiles(dst, files); err == nil {
+		t.Fatal("installGeoFiles succeeded despite blocked second target")
+	}
+	got, err := os.ReadFile(filepath.Join(dst, "geoip.dat"))
+	if err != nil || string(got) != "old ip" {
+		t.Errorf("geoip.dat after rollback = %q (%v), want \"old ip\"", got, err)
 	}
 }

@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"runtime"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/xjasonlyu/tun2socks/v2/core/device"
@@ -25,7 +27,8 @@ import (
 // leaving a tunnel up over a stopped xray.
 var (
 	sessionMu      sync.Mutex
-	sessionRunning bool // a session is up; guarded by sessionMu
+	sessionRunning bool          // a session is up; guarded by sessionMu
+	sessionGen     atomic.Uint64 // incremented on every session start and stop
 )
 
 var errSessionRunning = errors.New("a session is already running")
@@ -169,6 +172,12 @@ func startSessionWith(configJson, assetDir string, params proxyParams, udpDefaul
 		return err
 	}
 	xrayUp = true
+	sessionGen.Add(1)
+	if udpDefault == iosUDPTimeout {
+		// On iOS's 50 MB Jetsam ceiling, collect the transient JSON/protobuf
+		// garbage from config decoding before gVisor allocates its stack.
+		runtime.GC()
+	}
 	udpSessionDefault.Store(int64(udpDefault))
 	if err = startTun(); err != nil {
 		return err
@@ -179,16 +188,18 @@ func startSessionWith(configJson, assetDir string, params proxyParams, udpDefaul
 	return nil
 }
 
-// stopParts stops everything a session can have started, tunnel first, xray
-// last. A panic in one step is turned into the error of that step; the rest
-// still run.
+// stopParts stops everything a session can have started: tunnel first (so
+// traffic stops immediately without waiting on an in-flight FreeOSMemory),
+// xray second, and memory-return loop last. A panic in one step is turned
+// into the error of that step; the rest still run.
 func stopParts() (err error) {
+	sessionGen.Add(1)
 	for _, stop := range []func() error{
-		func() error { StopMemoryReturn(); return nil },
 		func() error { stopTun(); return nil },
 		func() error { stopTunIO(); return nil },
 		func() error { udpSessionDefault.Store(0); return nil },
 		stopXray,
+		func() error { StopMemoryReturn(); return nil },
 	} {
 		if e := runStop(stop); e != nil && err == nil {
 			err = e

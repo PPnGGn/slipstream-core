@@ -113,6 +113,8 @@ func prefixList(ss ...string) []netip.Prefix {
 func planGuard(ipv6 bool) []fwRule {
 	rules := []fwRule{
 		{Name: "guard: permit the service", Weight: wService, Action: fwPermit, Hard: true, V4: true, V6: true, OwnProcess: true},
+		{Name: "guard: permit loopback", Weight: wLoopback, Action: fwPermit, Hard: true, V4: true, V6: true, Loopback: true},
+		{Name: "guard: permit loopback ICMP", Weight: wLoopback, Action: fwPermit, Hard: true, V4: true, V6: true, Loopback: true, Transport: true},
 		{Name: "guard: permit DHCP IPv4", Weight: wException, Action: fwPermit, Hard: true, V4: true, Protos: []uint8{protoUDP}, LocalPort: 68, RemotePort: 67},
 		{Name: "guard: permit DHCP IPv6", Weight: wException, Action: fwPermit, Hard: true, V6: true, Protos: []uint8{protoUDP}, LocalPort: 546, RemotePort: 547},
 		// The block below is at ALE auth connect, where a connection is seen;

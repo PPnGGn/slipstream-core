@@ -465,3 +465,72 @@ func TestForceThroughProxyHandlesCaseFoldedRoutingKeys(t *testing.T) {
 		})
 	}
 }
+
+func TestForceThroughProxyStripsDNSHosts(t *testing.T) {
+	in := `{"dns": {"servers": ["1.1.1.1"], "hosts": {"example.com": "127.0.0.1"}}, "outbounds": [{"protocol": "socks", "tag": "proxy"}]}`
+	out, err := forceThroughProxy(in, "example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cfg map[string]any
+	if err := json.Unmarshal([]byte(out), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	dnsBlock, _ := cfg["dns"].(map[string]any)
+	if _, ok := dnsBlock["hosts"]; ok {
+		t.Fatalf("dns.hosts survived forceThroughProxy: %v", dnsBlock)
+	}
+}
+
+func TestMeasureDelayRestoresAssetDir(t *testing.T) {
+	origDir := t.TempDir()
+	setAssetDir(origDir)
+	t.Cleanup(func() { setAssetDir("") })
+
+	// Bad config fails in decodeCoreConfig or earlier; use a valid config with
+	// a nonexistent assetDir and verify XRAY_LOCATION_ASSET is restored even when
+	// decodeCoreConfig fails or succeeds.
+	otherDir := t.TempDir()
+	// Config references a missing geoip file in otherDir so MeasureDelay stops
+	// right after decodeCoreConfig without needing a network socket.
+	cfg := `{"outbounds":[{"protocol":"socks","tag":"proxy"}],"routing":{"rules":[{"type":"field","ip":["geoip:us"],"outboundTag":"proxy"}]}}`
+	_, _ = MeasureDelay(cfg, otherDir, "http://example.com/", 1000)
+
+	if got := os.Getenv("XRAY_LOCATION_ASSET"); got != origDir {
+		t.Fatalf("XRAY_LOCATION_ASSET = %q after MeasureDelay(otherDir), want restored %q", got, origDir)
+	}
+}
+
+func TestClampMeasureTimeout(t *testing.T) {
+	if got := clampMeasureTimeout(600_000); got != maxMeasureTimeoutMs {
+		t.Errorf("clampMeasureTimeout(600000) = %d, want %d", got, maxMeasureTimeoutMs)
+	}
+	if got := clampMeasureTimeout(5000); got != 5000 {
+		t.Errorf("clampMeasureTimeout(5000) = %d, want 5000", got)
+	}
+}
+
+func TestMeasureErrorRedactsURLQueryInRelease(t *testing.T) {
+	SetVerboseLogs(false)
+	t.Cleanup(func() { SetVerboseLogs(false) })
+	rawErr := fmt.Errorf(`Get "https://secret.example/check?token=hunter2": dial tcp 1.2.3.4:443: refused`)
+	got := formatMeasureError(rawErr).Error()
+	for _, secret := range []string{"secret.example", "hunter2", "1.2.3.4"} {
+		if containsString(got, secret) {
+			t.Errorf("formatMeasureError leaked %q in %q", secret, got)
+		}
+	}
+}
+
+func containsString(s, sub string) bool {
+	return len(sub) == 0 || (len(s) >= len(sub) && indexString(s, sub) >= 0)
+}
+
+func indexString(s, sub string) int {
+	for i := 0; i+len(sub) <= len(s); i++ {
+		if s[i:i+len(sub)] == sub {
+			return i
+		}
+	}
+	return -1
+}

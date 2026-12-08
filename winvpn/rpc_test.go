@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -386,5 +387,120 @@ func TestServeAcceptsConnectionsUntilTheListenerCloses(t *testing.T) {
 	case <-served:
 	case <-time.After(5 * time.Second):
 		t.Fatal("Serve did not return after the listener closed")
+	}
+}
+
+func TestRPCConnLimit(t *testing.T) {
+	srv, _, _, _ := newTestServer(t, nil, WithMaxConns(2))
+	c1 := connect(t, srv)
+	c2 := connect(t, srv)
+	// Confirm both connections are active before opening a third.
+	c1.wantResult(c1.call("status", nil), nil)
+	c2.wantResult(c2.call("status", nil), nil)
+
+	c3 := connect(t, srv)
+	r := c3.read()
+	if r.Error == nil || r.Error.Code != CodeBusy {
+		t.Fatalf("3rd connection reply = %+v, want busy error", r)
+	}
+	select {
+	case <-c3.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("excess connection was not closed")
+	}
+}
+
+func TestRPCSubscriberLimit(t *testing.T) {
+	srv, _, _, _ := newTestServer(t, nil, WithMaxSubscribers(1))
+	c1 := connect(t, srv)
+	c1.wantResult(c1.call("subscribe", nil), nil)
+	_ = c1.read() // initial status event
+
+	c2 := connect(t, srv)
+	r := c2.call("subscribe", nil)
+	if r.Error == nil || r.Error.Code != CodeBusy {
+		t.Fatalf("2nd subscriber reply = %+v, want busy error", r)
+	}
+}
+
+// Fast User Switching can change the active console user while a pipe
+// connection stays open. Mutating commands must re-run the authorizer.
+func TestRPCReauthorizesMutatingMethods(t *testing.T) {
+	var allow atomic.Bool
+	allow.Store(true)
+	var calls atomic.Int32
+	srv, _, _, _ := newTestServer(t, nil, WithAuthorizer(func(net.Conn) error {
+		calls.Add(1)
+		if !allow.Load() {
+			return errors.New("console user changed")
+		}
+		return nil
+	}))
+	c := connect(t, srv)
+	c.wantResult(c.call("status", nil), nil)
+	if calls.Load() != 1 {
+		t.Fatalf("authorizer calls after connect+status = %d, want 1", calls.Load())
+	}
+
+	// Console user switched away: mutating methods must now be refused.
+	allow.Store(false)
+	for _, tc := range []struct {
+		method string
+		params any
+	}{
+		{"start", sysproxyParams()},
+		{"stop", nil},
+		{"measure_delay", map[string]any{"configJson": testConfig, "url": "https://example.test/204"}},
+		{"import_geo", map[string]string{"dir": `C:\geo`}},
+	} {
+		r := c.call(tc.method, tc.params)
+		if r.Error == nil || r.Error.Code != CodeForbidden {
+			t.Errorf("%s after auth revocation = %+v, want forbidden", tc.method, r.Error)
+		}
+	}
+}
+
+type panickingImporter struct{}
+
+func (panickingImporter) Import(net.Conn, string) ([]string, error) {
+	panic("secret internal token 9999")
+}
+
+func TestRPCPanicDoesNotLeakInternalDetails(t *testing.T) {
+	srv, _, _, _ := newTestServer(t, panickingImporter{})
+	c := connect(t, srv)
+	r := c.call("import_geo", map[string]string{"dir": `C:\geo`})
+	if r.Error == nil || r.Error.Code != CodeInternal {
+		t.Fatalf("reply = %+v, want internal error", r)
+	}
+	if strings.Contains(r.Error.Message, "secret internal token") {
+		t.Errorf("panic error leaked raw details: %q", r.Error.Message)
+	}
+}
+
+func TestRPCMeasureDelayRefusesLocalProxyConfig(t *testing.T) {
+	srv, _, engine, _ := newTestServer(t, nil)
+	c := connect(t, srv)
+	ssrfCfg := `{"outbounds":[{"protocol":"socks","tag":"proxy","settings":{"servers":[{"address":"127.0.0.1","port":8080}]}}]}`
+	r := c.call("measure_delay", map[string]any{"configJson": ssrfCfg, "url": "https://example.test/204"})
+	if r.Error == nil || r.Error.Code != CodeBadRequest {
+		t.Fatalf("reply = %+v, want bad_request", r)
+	}
+	if engine.gotURL != "" {
+		t.Errorf("engine was called despite loopback proxy outbound: %q", engine.gotURL)
+	}
+}
+
+func TestRPCServerCloseDropsActiveConnections(t *testing.T) {
+	srv, _, _, _ := newTestServer(t, nil)
+	c := connect(t, srv)
+	c.wantResult(c.call("subscribe", nil), nil)
+	_ = c.read() // initial status
+
+	srv.Close()
+	select {
+	case <-c.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Server.Close did not terminate active subscriber connection")
 	}
 }

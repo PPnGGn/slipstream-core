@@ -70,8 +70,10 @@ extensions, or size the buffers, itself by then), `TestReplacementIsWrittenForTh
 `TestScratchCapIsWrittenForTheFileGoShips` fails, and `make bind-ios` refuses the copy: see what changed, then pin
 the new hash (`toolchain/original.sha256`, `toolchain/scratch.sha256`) or drop the change. The test
 `TestStreamsWithABodyCostLittleInTheCopy` opens 20 streams with a body in the stock toolchain and in the copy and
-compares the live heap: 10.9 MB against 0.7 MB. The cap is in the HTTP/2 client inside `net/http` only;
-`golang.org/x/net/http2`, which the MASQUE transport of xray uses, has the same one and is not changed.
+compares the live heap: 10.9 MB against 0.7 MB. On Go 1.27+ with `golang.org/x/net` >= v0.62,
+`golang.org/x/net/http2.Transport` (used by xray-core's XHTTP `splithttp` transport) delegates to `net/http`'s internal
+HTTP/2 client (`transport_wrap.go`), so the same 16 KB cap protects XHTTP H2 as well — pinned empirically by
+`TestXNetHTTP2StreamsWithABodyCostLittleInTheCopy`.
 
 The commit of the core is stamped into the binary (`-X`, from `git rev-parse`, with `-dirty` after it when the tree
 has uncommitted changes) and `BuildCommit()` returns it, next to `Version()` for the xray inside: put both in a bug
@@ -182,7 +184,7 @@ Four mechanisms look alike and are not one: each acts at a different moment, and
 |---|---|---|
 | GC at 25 percent growth (Android), 20 (iOS) | all the time, set when the library loads | keeps the heap from growing to twice the live data between collections; no memory limit, as one below the live data of a heavy config keeps the GC running non-stop |
 | `StartMemoryReturn`: GC and `FreeOSMemory` every 2 minutes | while a session runs | after a switch from a heavy config the GC threshold stays high, and on a light one the next GC may be minutes away; about 0.1% of the core's CPU |
-| `Stop` runs `FreeMemory` in a goroutine | when a session ends | the stopped session is garbage now; the app calls `Stop` on its main thread, so the GC is off it |
+| `Stop` runs `FreeMemoryAsync` (Android) / `FreeMemory2xAsync` (iOS) | when a session ends | the stopped session is garbage now; single-flight background GC (2× GC on iOS to flush `sync.Pool` victims) returns memory without blocking the main thread |
 | `FreeMemory` from the app's `onTrimMemory` | when the system asks for memory | on Android only; the same call, in the background |
 
 Take none of them out without measuring on a phone: they were measured as a set (iOS, steps of the memory work in the

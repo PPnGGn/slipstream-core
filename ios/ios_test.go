@@ -5,6 +5,7 @@ import (
 	"math"
 	"net/netip"
 	"os"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -277,5 +278,65 @@ func TestWriteCopiesThePacket(t *testing.T) {
 	pkt[0] = 0 // the caller reuses its buffer
 	if flow.written[0][0] != 0x45 {
 		t.Error("the flow received the caller's buffer, not a copy")
+	}
+}
+
+func TestStartRejectsNilFlow(t *testing.T) {
+	if err := Start(`{"outbounds":[{"protocol":"freedom","tag":"direct"}]}`, nil, ""); err == nil {
+		_ = Stop()
+		t.Fatal("Start accepted a nil PacketFlow")
+	}
+}
+
+type infiniteEmptyFlow struct{}
+
+func (infiniteEmptyFlow) ReadPacket() ([]byte, error) { return nil, nil }
+func (infiniteEmptyFlow) WritePacket([]byte) error    { return nil }
+
+func TestReadAbortsAfterTooManyConsecutiveEmptyPackets(t *testing.T) {
+	if _, err := (packetFlowRW{flow: infiniteEmptyFlow{}}).Read(make([]byte, mtu)); err == nil {
+		t.Fatal("Read looped or succeeded on infinite empty packets")
+	}
+}
+
+func TestSetGCTuningRejectsNegativeAndOverflowLimitMB(t *testing.T) {
+	slipcore.SetVerboseLogs(true)
+	t.Cleanup(func() {
+		slipcore.SetVerboseLogs(false)
+		_ = slipcore.SetGCTuning(20, 0)
+	})
+	if err := SetGCTuning(20, -1); err == nil {
+		t.Error("SetGCTuning accepted negative limitMB")
+	}
+	if err := SetGCTuning(20, math.MaxInt); err == nil {
+		t.Error("SetGCTuning accepted overflowing limitMB")
+	}
+}
+
+func TestInitCapsGOMAXPROCS(t *testing.T) {
+	if got := runtime.GOMAXPROCS(0); got > 3 {
+		t.Errorf("GOMAXPROCS = %d after ios init, want <= 3", got)
+	}
+}
+
+func TestStopHandsMemoryBackToOS(t *testing.T) {
+	b := make([]byte, 64<<20)
+	runtime.KeepAlive(b)
+	before := slipcore.ReadMemorySnapshot().RetainedBytes
+
+	if err := Stop(); err != nil {
+		t.Fatalf("Stop() error: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		after := slipcore.ReadMemorySnapshot().RetainedBytes
+		if after <= before-48<<20 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("retained %d MB before, %d MB 2 s later; want 48+ MB handed back on ios.Stop()",
+				before>>20, after>>20)
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }

@@ -1,13 +1,23 @@
 package ios
 
 import (
+	"errors"
 	"fmt"
+	"io"
+	"math"
+	"runtime"
 	"time"
 
 	slipcore "slipstream-core/core"
 )
 
 func init() {
+	// Cap GOMAXPROCS to 3 in the Network Extension: iPhones expose 6 cores, so
+	// uncapped Go keeps 6 per-P mcache/sync.Pool shards and extra OS threads
+	// inside the 50 MB Jetsam budget.
+	if runtime.GOMAXPROCS(0) > 3 {
+		runtime.GOMAXPROCS(3)
+	}
 	// Let the heap grow to 1.2x live data between GCs: the Network Extension
 	// lives under a hard memory limit. No memory limit of our own yet; it needs
 	// a measurement on a device with a large geo config.
@@ -48,6 +58,28 @@ type PacketFlow interface {
 	WritePacket(packet []byte) error
 }
 
+// BatchPacketFlow is an optional extension of PacketFlow for Swift bridges
+// that batch packets over NEPacketTunnelFlow.readPacketObjects /
+// writePacketObjects using length-prefixed [uint16 BE len][payload]... frames.
+// Implementing it cuts ObjC<->Go crossing overhead by 30-60x without breaking
+// callers that only implement PacketFlow.
+type BatchPacketFlow interface {
+	PacketFlow
+	ReadPackets() ([]byte, error)
+	WritePackets(framed []byte) error
+}
+
+// CloseablePacketFlow is an optional extension of PacketFlow whose Close
+// unblocks an in-flight ReadPacket / ReadPackets call so Stop() finishes
+// immediately without waiting for the 2 s timeout.
+type CloseablePacketFlow interface {
+	Close() error
+}
+
+// maxConsecutiveInvalidPackets guards against a broken bridge returning empty
+// or oversized packets in a tight loop at 100% CPU.
+const maxConsecutiveInvalidPackets = 64
+
 type packetFlowRW struct {
 	flow PacketFlow
 }
@@ -56,17 +88,42 @@ type packetFlowRW struct {
 // flow ends the read side, and with it the tunnel: the stack stops reading on
 // the first error. A packet it cannot use is skipped instead: an empty one, and
 // one longer than b (the MTU), which cut to fit would reach the stack as a
-// corrupt packet whose header promises more than it carries.
+// corrupt packet whose header promises more than it carries. More than
+// maxConsecutiveInvalidPackets invalid packets in a row abort with an error so
+// a broken flow cannot spin at 100% CPU.
 func (p packetFlowRW) Read(b []byte) (int, error) {
+	invalid := 0
 	for {
 		pkt, err := p.flow.ReadPacket()
 		if err != nil {
 			return 0, err
 		}
 		if len(pkt) == 0 || len(pkt) > len(b) {
+			invalid++
+			if invalid > maxConsecutiveInvalidPackets {
+				return 0, fmt.Errorf("packet flow returned %d consecutive empty/oversize packets", invalid)
+			}
 			continue
 		}
 		return copy(b, pkt), nil
+	}
+}
+
+func (p packetFlowRW) ReadPacket() ([]byte, error) {
+	invalid := 0
+	for {
+		pkt, err := p.flow.ReadPacket()
+		if err != nil {
+			return nil, err
+		}
+		if len(pkt) == 0 {
+			invalid++
+			if invalid > maxConsecutiveInvalidPackets {
+				return nil, fmt.Errorf("packet flow returned %d consecutive empty packets", invalid)
+			}
+			continue
+		}
+		return pkt, nil
 	}
 }
 
@@ -77,6 +134,50 @@ func (p packetFlowRW) Write(b []byte) (int, error) {
 		return 0, err
 	}
 	return len(b), nil
+}
+
+// WritePacketOwned forwards a freshly allocated packet directly to flow without
+// making a second copy (used by core's iosLinkEndpoint).
+func (p packetFlowRW) WritePacketOwned(packet []byte) error {
+	return p.flow.WritePacket(packet)
+}
+
+type batchPacketFlowRW struct {
+	packetFlowRW
+	batch BatchPacketFlow
+}
+
+func (b batchPacketFlowRW) ReadPackets() ([]byte, error)     { return b.batch.ReadPackets() }
+func (b batchPacketFlowRW) WritePackets(framed []byte) error { return b.batch.WritePackets(framed) }
+
+type closeablePacketFlowRW struct {
+	packetFlowRW
+	closer CloseablePacketFlow
+}
+
+func (c closeablePacketFlowRW) Close() error { return c.closer.Close() }
+
+type batchCloseablePacketFlowRW struct {
+	batchPacketFlowRW
+	closer CloseablePacketFlow
+}
+
+func (c batchCloseablePacketFlowRW) Close() error { return c.closer.Close() }
+
+func wrapPacketFlow(flow PacketFlow) io.ReadWriter {
+	base := packetFlowRW{flow: flow}
+	batch, isBatch := flow.(BatchPacketFlow)
+	closer, isClose := flow.(CloseablePacketFlow)
+	switch {
+	case isBatch && isClose:
+		return batchCloseablePacketFlowRW{batchPacketFlowRW: batchPacketFlowRW{packetFlowRW: base, batch: batch}, closer: closer}
+	case isBatch:
+		return batchPacketFlowRW{packetFlowRW: base, batch: batch}
+	case isClose:
+		return closeablePacketFlowRW{packetFlowRW: base, closer: closer}
+	default:
+		return base
+	}
 }
 
 // TunnelNetwork is what the extension gives the virtual interface of one
@@ -112,18 +213,24 @@ func NewTunnelNetwork() (*TunnelNetwork, error) {
 // Start starts xray and the tunnel over flow. A failed Start leaves nothing
 // running; a Start while a session runs is refused.
 func Start(configJson string, flow PacketFlow, assetDir string) error {
-	return slipcore.StartIO(configJson, packetFlowRW{flow: flow}, assetDir)
+	if flow == nil {
+		return errors.New("start: nil packet flow")
+	}
+	return slipcore.StartIO(configJson, wrapPacketFlow(flow), assetDir)
 }
 
 // Stop ends the session. Safe to call at any time and any number of times; if
 // a Start is still working, Stop waits for it and then stops what it started.
 //
 // Make the flow's blocked ReadPacket return an error before calling Stop (the
-// app's bridge does it in close()). Stop waits for the read side for two
-// seconds and then gives up, logging it, and the reading goroutine stays
-// behind until ReadPacket returns.
+// app's bridge does it in close(), or implement CloseablePacketFlow). Stop
+// waits for the read side for two seconds and then gives up, logging it, and
+// schedules a background 2x GC + FreeOSMemory pass so the stopped session's
+// heap and sync.Pool victim cache are returned before the next Start.
 func Stop() error {
-	return slipcore.Stop()
+	err := slipcore.Stop()
+	slipcore.FreeMemory2xAsync()
+	return err
 }
 
 // StatusHandler is implemented by the app and is told about what happens to a
@@ -236,6 +343,9 @@ func QueryMemory() *MemoryStats {
 func SetGCTuning(percent int, limitMB int) error {
 	if err := slipcore.RequireDebug(); err != nil {
 		return err
+	}
+	if limitMB < 0 || int64(limitMB) > math.MaxInt64>>20 {
+		return fmt.Errorf("gc limitMB %d: out of range", limitMB)
 	}
 	return slipcore.SetGCTuning(percent, int64(limitMB)<<20)
 }

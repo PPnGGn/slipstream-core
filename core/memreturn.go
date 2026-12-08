@@ -8,11 +8,24 @@ import (
 var (
 	memReturnMu sync.Mutex
 	memReturn   *loop
+
+	// memReturnMinRetainedBytes skips the periodic STW GC when Go's retained
+	// footprint is already modest (avoids 30 idle wakeups/hr on battery).
+	// Declared as vars so unit tests can adjust watermark / hook FreeMemory.
+	memReturnMinRetainedBytes int64 = 14 << 20
+	memReturnFreeFn                 = FreeMemory
 )
 
-// startMemoryReturn runs FreeMemory every interval.
+func maybeReturnMemory() {
+	if memReturnMinRetainedBytes > 0 && ReadMemorySnapshot().RetainedBytes < memReturnMinRetainedBytes {
+		return
+	}
+	memReturnFreeFn()
+}
+
+// startMemoryReturn runs maybeReturnMemory every interval.
 func startMemoryReturn(interval time.Duration) *loop {
-	return startLoop(interval, FreeMemory)
+	return startLoop(interval, maybeReturnMemory)
 }
 
 // StartMemoryReturn runs a GC and hands free memory back to the OS every

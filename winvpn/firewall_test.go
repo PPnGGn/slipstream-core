@@ -367,15 +367,26 @@ func TestPlanGuardHoldsEverythingButTheServiceAndDHCP(t *testing.T) {
 	}
 }
 
-// Nothing beyond the service and DHCP may get out while the guard is the only
-// thing left: a permit here would be a hole that outlives the service.
+// Nothing beyond the service, loopback and DHCP may get out while the guard is
+// the only thing left: loopback never leaves the machine and keeps local IPC
+// working while the kill switch holds external traffic.
 func TestPlanGuardPermitsOnlyTheServiceAndDHCP(t *testing.T) {
-	for _, r := range planGuard(false) {
+	rules := planGuard(false)
+	loop := mustOne(t, rules, "guard: permit loopback")
+	if loop.Action != fwPermit || !loop.Loopback || !loop.Hard || !loop.V4 || !loop.V6 || loop.Transport {
+		t.Errorf("guard loopback permit = %+v", loop)
+	}
+	loopICMP := mustOne(t, rules, "guard: permit loopback ICMP")
+	if loopICMP.Action != fwPermit || !loopICMP.Loopback || !loopICMP.Hard || !loopICMP.V4 || !loopICMP.V6 || !loopICMP.Transport {
+		t.Errorf("guard loopback ICMP permit = %+v", loopICMP)
+	}
+	for _, r := range rules {
 		if r.Action != fwPermit {
 			continue
 		}
 		switch r.Name {
-		case "guard: permit the service", "guard: permit DHCP IPv4", "guard: permit DHCP IPv6":
+		case "guard: permit the service", "guard: permit loopback", "guard: permit loopback ICMP",
+			"guard: permit DHCP IPv4", "guard: permit DHCP IPv6":
 		default:
 			t.Errorf("the guard permits %q: %+v", r.Name, r)
 		}
@@ -392,7 +403,7 @@ func TestPlanGuardAlwaysBlocksBothFamilies(t *testing.T) {
 			t.Errorf("guard (IPv6 %t) block = %+v, want both families", ipv6, all)
 		}
 		for _, r := range rules {
-			if len(r.RemoteNets) != 0 || r.Tunnel || r.Loopback {
+			if len(r.RemoteNets) != 0 || r.Tunnel {
 				t.Errorf("the guard depends on a user choice: %+v", r)
 			}
 		}

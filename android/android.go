@@ -11,6 +11,7 @@ package android
 import (
 	"fmt"
 	"io"
+	"math"
 	"time"
 
 	slipcore "slipstream-core/core"
@@ -124,9 +125,10 @@ func Stop() error {
 	// The stopped session is garbage now. Left alone it waits for the next GC
 	// and then goes back to the OS bit by bit — minutes under light traffic,
 	// so after a switch the monitor kept showing the previous, heavier session.
-	// In a goroutine: the app calls Stop on its main thread, and a full GC on
-	// a slow phone must not freeze the UI.
-	go slipcore.FreeMemory()
+	// In a background single-flight worker: the app calls Stop on its main
+	// thread, and a full GC on a slow phone must not freeze the UI or overlap
+	// with another Stop/onTrimMemory GC.
+	slipcore.FreeMemoryAsync()
 	return err
 }
 
@@ -186,7 +188,7 @@ func QueryMemory() *MemoryStats {
 // FreeMemory runs a GC and hands every free page back to the OS, in the
 // background: the app calls it from onTrimMemory, on its main thread.
 func FreeMemory() {
-	go slipcore.FreeMemory()
+	slipcore.FreeMemoryAsync()
 }
 
 // SetMemoryLog turns the "mem:" logcat line (every 3 s) on or off. Off by
@@ -203,6 +205,9 @@ func SetMemoryLog(on bool) {
 func SetGCTuning(percent int, limitMB int) error {
 	if err := slipcore.RequireDebug(); err != nil {
 		return err
+	}
+	if limitMB < 0 || int64(limitMB) > math.MaxInt64>>20 {
+		return fmt.Errorf("gc limitMB %d: out of range", limitMB)
 	}
 	return slipcore.SetGCTuning(percent, int64(limitMB)<<20)
 }

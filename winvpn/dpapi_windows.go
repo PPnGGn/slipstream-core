@@ -5,6 +5,7 @@ package winvpn
 import (
 	"fmt"
 	"path/filepath"
+	"runtime"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -53,11 +54,20 @@ func dpapi(in []byte, protect bool) ([]byte, error) {
 			_, _ = windows.LocalFree(windows.Handle(unsafe.Pointer(name)))
 		}
 	}
+	runtime.KeepAlive(in)
+	runtime.KeepAlive(&inBlob)
+	if out.Data != nil {
+		defer func() {
+			if out.Size > 0 {
+				clear(unsafe.Slice(out.Data, out.Size))
+			}
+			_, _ = windows.LocalFree(windows.Handle(unsafe.Pointer(out.Data)))
+		}()
+	}
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _, _ = windows.LocalFree(windows.Handle(unsafe.Pointer(out.Data))) }()
-	if out.Size == 0 {
+	if out.Size == 0 || out.Data == nil {
 		return []byte{}, nil
 	}
 	// The buffer belongs to the system until LocalFree: copy before it goes.

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 )
@@ -26,6 +27,10 @@ const sessionVersion = 1
 // sessionMagic marks the file as ours, so another file that happens to be at
 // the path is refused before it is handed to the cipher.
 var sessionMagic = []byte("SLPSESS\x00")
+
+// maxSessionFileBytes bounds how much of session.dat Load will read into RAM.
+// Declared as a var so tests can lower it.
+var maxSessionFileBytes int64 = 16 << 20
 
 // cipherFunc is what the platform gives the store: encrypt or decrypt with the
 // account of the service.
@@ -63,6 +68,7 @@ func (s *fileSessionStore) Save(p StartParams) error {
 	if err != nil {
 		return fmt.Errorf("encode the session: %w", err)
 	}
+	defer clear(plain)
 	blob, err := s.protect(plain)
 	if err != nil {
 		return fmt.Errorf("encrypt the session: %w", err)
@@ -88,12 +94,20 @@ func (s *fileSessionStore) Load() (StartParams, bool, error) {
 	if s == nil {
 		return StartParams{}, false, nil
 	}
-	raw, err := os.ReadFile(s.path)
+	f, err := os.Open(s.path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return StartParams{}, false, nil
 	}
 	if err != nil {
 		return StartParams{}, false, fmt.Errorf("read the session: %w", err)
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxSessionFileBytes+1))
+	_ = f.Close()
+	if err != nil {
+		return StartParams{}, false, fmt.Errorf("read the session: %w", err)
+	}
+	if int64(len(raw)) > maxSessionFileBytes {
+		return StartParams{}, false, fmt.Errorf("the session file %s exceeds %d bytes", s.path, maxSessionFileBytes)
 	}
 	if !bytes.HasPrefix(raw, sessionMagic) {
 		return StartParams{}, false, fmt.Errorf("the session file %s is not the service's", s.path)
@@ -102,6 +116,7 @@ func (s *fileSessionStore) Load() (StartParams, bool, error) {
 	if err != nil {
 		return StartParams{}, false, fmt.Errorf("decrypt the session: %w", err)
 	}
+	defer clear(plain)
 	var st storedSession
 	if err := json.Unmarshal(plain, &st); err != nil {
 		return StartParams{}, false, fmt.Errorf("decode the session: %w", err)

@@ -79,46 +79,66 @@ func (b *tunBackend) startLocked(configJson, assetDir string, opts TunOptions) e
 		return err
 	}
 
-	eg, err := startEgress(netip.MustParseAddr(network.DNS4))
+	var (
+		succeeded       bool
+		eg              *egress
+		fw              *firewall
+		coreStarted     bool
+		freshGuardAdded bool
+	)
+	defer func() {
+		if succeeded {
+			return
+		}
+		if freshGuardAdded {
+			_ = releaseGuard()
+			_ = b.g.Close()
+			b.g = nil
+		}
+		if fw != nil {
+			_ = fw.Close()
+		}
+		if coreStarted {
+			_ = slipcore.Stop()
+		}
+		if eg != nil {
+			eg.Close()
+		}
+	}()
+
+	eg, err = startEgress(netip.MustParseAddr(network.DNS4))
 	if err != nil {
 		return err
 	}
 
 	dev, luid, err := openAdapter(plan)
 	if err != nil {
-		eg.Close()
 		return err
 	}
 	eg.setOurLUID(uint64(luid))
 
 	// From here the device is the core's: it closes it when the start fails.
 	if err := slipcore.StartDevice(configJson, dev, assetDir); err != nil {
-		eg.Close()
 		return err
 	}
+	coreStarted = true
 	// The firewall before the routes: the moment traffic starts to flow into the
 	// tunnel, the DNS guard and the rest are already there. A tunnel without them
 	// is not what the user asked for, so a failure here fails the start.
-	fw, err := enableFirewall(uint64(luid), FirewallOptions{KillSwitch: opts.KillSwitch, IPv6: opts.IPv6, LanBypass: opts.LanBypass})
+	fw, err = enableFirewall(uint64(luid), FirewallOptions{KillSwitch: opts.KillSwitch, IPv6: opts.IPv6, LanBypass: opts.LanBypass})
 	if err != nil {
-		_ = slipcore.Stop()
-		eg.Close()
 		return fmt.Errorf("the firewall rules of the tunnel: %w", err)
 	}
 	hadGuard := b.g != nil
-	adoptedGuard := false
 	if opts.KillSwitch {
 		// The guard is placed before the routes, so that a crash at any moment
 		// from here on leaves the traffic blocked. A guard that is already there
 		// (the service died under a protected session) is adopted, not doubled.
 		g, adopted, err := installGuard(opts)
 		if err != nil {
-			_ = fw.Close()
-			_ = slipcore.Stop()
-			eg.Close()
 			return fmt.Errorf("the persistent guard of the kill switch: %w", err)
 		}
-		adoptedGuard = adopted
+		freshGuardAdded = !hadGuard && !adopted
 		_ = b.g.Close()
 		b.g = g
 	} else {
@@ -126,29 +146,16 @@ func (b *tunBackend) startLocked(configJson, assetDir string, opts TunOptions) e
 		// session does not ask for one. Release it only after our dynamic DNS/IPv6
 		// guards are in place, so the gap while the core starts never leaks.
 		if err := releaseGuard(); err != nil {
-			_ = fw.Close()
-			_ = slipcore.Stop()
-			eg.Close()
 			return fmt.Errorf("release the guard of an earlier session: %w", err)
 		}
 		_ = b.g.Close()
 		b.g = nil
 	}
 	if err := addRoutes(luid, plan); err != nil {
-		if opts.KillSwitch && !hadGuard && !adoptedGuard {
-			// A fresh start that never reached a working tunnel has no saved
-			// session to restore; leaving a newly created persistent guard behind
-			// would cut the PC off in StateError with nothing to recover it.
-			_ = releaseGuard()
-			_ = b.g.Close()
-			b.g = nil
-		}
-		_ = fw.Close()
-		_ = slipcore.Stop()
-		eg.Close()
 		return err
 	}
 	b.eg, b.fw = eg, fw
+	succeeded = true
 
 	slipcore.LogInfo(fmt.Sprintf("tunnel is up: adapter %s, %s, DNS %v, kill switch %t, IPv6 %t, LAN bypass %t",
 		adapterName, plan.Addr4, plan.DNS4, opts.KillSwitch, opts.IPv6, opts.LanBypass), "service")
@@ -207,8 +214,13 @@ func (b *tunBackend) Restart(configJson, assetDir string, opts TunOptions) error
 	newOpts := FirewallOptions{KillSwitch: opts.KillSwitch, IPv6: opts.IPv6, LanBypass: opts.LanBypass}
 	if b.fw.opts != newOpts {
 		// The rules of the held session were made for other choices. The guard,
-		// installed above, holds the traffic while they change places.
-		if err := b.fw.Close(); err != nil {
+		// installed above, holds the traffic while they change places. Clear
+		// b.fw right after closing so a subsequent enableFirewall failure never
+		// leaves a closed *firewall looking active to Holding() or the next Restart.
+		err := b.fw.Close()
+		b.fw = nil
+		if err != nil {
+			_ = slipcore.Stop()
 			return fmt.Errorf("take the rules of the held session down: %w", err)
 		}
 		fw, err := enableFirewall(uint64(luid), newOpts)
@@ -272,7 +284,7 @@ func (b *tunBackend) Stop() error {
 	if gerr := releaseGuard(); gerr == nil {
 		_ = b.g.Close()
 		b.g = nil
-	} else if b.g != nil || !errors.Is(gerr, windows.ERROR_ACCESS_DENIED) {
+	} else if b.g != nil || !errors.Is(gerr, windows.ERROR_ACCESS_DENIED) || guardInSystem() {
 		if err == nil {
 			err = gerr
 		}

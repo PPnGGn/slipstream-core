@@ -59,13 +59,16 @@ func openAsClient(conn net.Conn, dir string) (map[string]*os.File, error) {
 		runtime.UnlockOSThread()
 		return nil, fmt.Errorf("take the identity of the client: %w", err)
 	}
-	files, openErr := openGeoFiles(dir)
-	if err := windows.RevertToSelf(); err != nil {
-		// The thread still has the user's identity, and nothing that runs here
-		// afterwards may. The thread stays tied to this goroutine (no unlock), and
-		// the service ends: the service manager starts it again.
-		os.Exit(1)
-	}
-	runtime.UnlockOSThread()
-	return files, openErr
+	// Defer RevertToSelf so even a panic inside openGeoFiles cannot leave an
+	// OS thread impersonating the client token.
+	defer func() {
+		if err := windows.RevertToSelf(); err != nil {
+			// The thread still has the user's identity, and nothing that runs here
+			// afterwards may. The thread stays tied to this goroutine (no unlock), and
+			// the service ends: the service manager starts it again.
+			os.Exit(1)
+		}
+		runtime.UnlockOSThread()
+	}()
+	return openGeoFiles(dir)
 }

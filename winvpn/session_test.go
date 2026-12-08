@@ -171,6 +171,21 @@ func TestSessionStoreSaveIsAtomic(t *testing.T) {
 	}
 }
 
+func TestSessionStoreRefusesOversizeFile(t *testing.T) {
+	orig := maxSessionFileBytes
+	maxSessionFileBytes = 64
+	t.Cleanup(func() { maxSessionFileBytes = orig })
+
+	s := newTestStore(t)
+	big := append(append([]byte{}, sessionMagic...), bytes.Repeat([]byte("a"), 128)...)
+	if err := os.WriteFile(s.path, big, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.Load(); err == nil {
+		t.Fatal("Load accepted a session file larger than maxSessionFileBytes")
+	}
+}
+
 func mustJSON(t *testing.T, v any) []byte {
 	t.Helper()
 	b, err := json.Marshal(v)

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"os"
 	"strconv"
 	"sync"
 	"time"
@@ -21,7 +22,21 @@ import (
 
 // measureInboundTag tags connections dialed by MeasureDelay so its forced
 // routing rule binds strictly to the measurement probe.
-const measureInboundTag = "__measure__"
+const (
+	measureInboundTag   = "__measure__"
+	maxMeasureTimeoutMs = 30_000
+)
+
+func clampMeasureTimeout(timeoutMs int) int {
+	if timeoutMs > maxMeasureTimeoutMs {
+		return maxMeasureTimeoutMs
+	}
+	return timeoutMs
+}
+
+func formatMeasureError(err error) error {
+	return fmt.Errorf("measure: %s", releaseSafe(err.Error(), verboseLogs.Load()))
+}
 
 // measureMu lets one measurement run at a time. They are started by a tap,
 // the app queues them itself; this only keeps two of them from juggling the
@@ -53,6 +68,7 @@ func MeasureDelay(configJson, assetDir, rawURL string, timeoutMs int) (int64, er
 	if timeoutMs <= 0 {
 		return 0, errors.New("measure: the timeout must be positive")
 	}
+	timeoutMs = clampMeasureTimeout(timeoutMs)
 	target, err := url.Parse(rawURL)
 	if err != nil {
 		return 0, fmt.Errorf("measure: bad url: %w", err)
@@ -75,10 +91,30 @@ func MeasureDelay(configJson, assetDir, rawURL string, timeoutMs int) (int64, er
 	defer measureMu.Unlock()
 
 	assetMu.Lock()
+	var (
+		prevDot, prevUpper string
+		hadDotOK, hadUpOK  bool
+		prevFlag           bool
+	)
 	if assetDir != "" {
+		prevDot, hadDotOK = os.LookupEnv("xray.location.asset")
+		prevUpper, hadUpOK = os.LookupEnv("XRAY_LOCATION_ASSET")
+		prevFlag = assetEnvSet.Load()
 		setAssetDir(assetDir)
 	}
 	coreConfig, err := decodeCoreConfig(hardened)
+	if assetDir != "" {
+		restoreEnv := func(key, val string, existed bool) {
+			if existed {
+				_ = os.Setenv(key, val)
+			} else {
+				_ = os.Unsetenv(key)
+			}
+		}
+		restoreEnv("xray.location.asset", prevDot, hadDotOK)
+		restoreEnv("XRAY_LOCATION_ASSET", prevUpper, hadUpOK)
+		assetEnvSet.Store(prevFlag)
+	}
 	assetMu.Unlock()
 	if err != nil {
 		return 0, err
@@ -150,7 +186,7 @@ func measureRequest(ctx context.Context, client *http.Client, rawURL string) (ti
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			return 0, errors.New("measure: timed out")
 		}
-		return 0, fmt.Errorf("measure: %w", err)
+		return 0, formatMeasureError(err)
 	}
 	elapsed := time.Since(start)
 	defer resp.Body.Close()
@@ -173,6 +209,9 @@ func measureRequest(ctx context.Context, client *http.Client, rawURL string) (ti
 // measurement would prove nothing about a server, and a config the app wrote
 // could use it to send a request of the service to a host of its choosing.
 func forceThroughProxy(configJson, host string) (string, error) {
+	if len(configJson) > maxConfigBytes {
+		return "", fmt.Errorf("measure: config is %d bytes, exceeds limit of %d", len(configJson), maxConfigBytes)
+	}
 	var cfg map[string]any
 	if err := json.Unmarshal([]byte(configJson), &cfg); err != nil {
 		return "", fmt.Errorf("measure: decode config: %w", err)
@@ -182,6 +221,12 @@ func forceThroughProxy(configJson, host string) (string, error) {
 	}
 
 	dedupeFoldedKeys(cfg)
+
+	// Strip dns.hosts so a measurement config cannot remap the probe hostname
+	// to a loopback/LAN address.
+	forEachObject(cfg, []string{"dns"}, func(dns map[string]any) {
+		deleteKey(dns, "hosts")
+	})
 
 	if err := requireProxyOutbound(cfg); err != nil {
 		return "", err

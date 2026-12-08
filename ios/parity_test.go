@@ -64,7 +64,9 @@ func TestAndroidAndIosExposeTheSameAPI(t *testing.T) {
 		"LocalProxy":     "the iOS app is not excluded from the tunnel",
 	}
 	iosOnly := map[string]string{
-		"PacketFlow": "iOS has no TUN descriptor, packets come through the flow",
+		"PacketFlow":          "iOS has no TUN descriptor, packets come through the flow",
+		"BatchPacketFlow":     "optional iOS packet batching interface over NEPacketTunnelFlow",
+		"CloseablePacketFlow": "optional iOS flow closer to unblock ReadPacket on Stop",
 	}
 
 	check := func(kind string, android, ios map[string]bool) {

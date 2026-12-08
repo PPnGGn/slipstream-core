@@ -40,4 +40,13 @@ func TestTheIOTunnelHasTheSmallTCPBuffers(t *testing.T) {
 			t.Errorf("%s buffers are %v, want %v", what, got, want)
 		}
 	}
+
+	var sack tcpip.TCPSACKEnabled
+	var moderate tcpip.TCPModerateReceiveBufferOption
+	if err := st.TransportProtocolOption(tcp.ProtocolNumber, &sack); err == nil {
+		t.Logf("iOS gVisor TCP SACK=%v", bool(sack))
+	}
+	if err := st.TransportProtocolOption(tcp.ProtocolNumber, &moderate); err == nil {
+		t.Logf("iOS gVisor TCP ModerateReceiveBuffer=%v", bool(moderate))
+	}
 }

@@ -48,7 +48,29 @@ var (
 
 	registerOnce sync.Once
 	registerErr  error
+
+	// activeEgressResolver holds the currently running tunnel's egressResolver,
+	// or nil when no tunnel is up. Installing net.DefaultResolver once via
+	// resolverOnce avoids racing writes to the process-global variable while
+	// concurrent goroutines resolve hostnames.
+	resolverOnce         sync.Once
+	activeEgressResolver atomic.Pointer[egressResolver]
 )
+
+func installDelegatingResolver() {
+	resolverOnce.Do(func() {
+		fallback := &net.Dialer{Timeout: 5 * time.Second}
+		net.DefaultResolver = &net.Resolver{
+			PreferGo: true,
+			Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+				if r := activeEgressResolver.Load(); r != nil {
+					return r.dial(ctx, network, address)
+				}
+				return fallback.DialContext(ctx, network, address)
+			},
+		}
+	})
+}
 
 // registerController hands controlEgress to xray. There is no way to take it
 // back, so it is done once per process, and controlEgress itself does nothing
@@ -182,7 +204,6 @@ type egress struct {
 	tunnelDNS netip.Addr
 	ours      atomic.Uint64 // the LUID of the tunnel's adapter, once there is one
 	res       egressResolver
-	prev      *net.Resolver
 
 	cb        *winipcfg.RouteChangeCallback
 	kick      chan struct{}
@@ -202,8 +223,8 @@ func startEgress(tunnelDNS netip.Addr) (*egress, error) {
 	if err := e.refresh(); err != nil {
 		return nil, err
 	}
-	e.prev = net.DefaultResolver
-	net.DefaultResolver = &net.Resolver{PreferGo: true, Dial: e.res.dial}
+	installDelegatingResolver()
+	activeEgressResolver.Store(&e.res)
 
 	cb, err := winipcfg.RegisterRouteChangeCallback(func(winipcfg.MibNotificationType, *winipcfg.MibIPforwardRow2) {
 		select {
@@ -313,8 +334,6 @@ func (e *egress) Close() {
 		e.wg.Wait()
 		egressV4.Store(0)
 		egressV6.Store(0)
-		if e.prev != nil {
-			net.DefaultResolver = e.prev
-		}
+		activeEgressResolver.CompareAndSwap(&e.res, nil)
 	})
 }

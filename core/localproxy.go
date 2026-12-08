@@ -126,6 +126,9 @@ func localInbounds(p proxyParams) []any {
 // is passed through untouched. verbose (debug builds only, see SetVerboseLogs)
 // keeps xray chatty instead.
 func hardenConfig(configJson string, p proxyParams, verbose bool) (string, error) {
+	if len(configJson) > maxConfigBytes {
+		return "", fmt.Errorf("harden config: config is %d bytes, exceeds limit of %d", len(configJson), maxConfigBytes)
+	}
 	// A map keeps fields we know nothing about, unlike a typed struct which
 	// would silently drop them on the way back.
 	var cfg map[string]any
@@ -138,13 +141,22 @@ func hardenConfig(configJson string, p proxyParams, verbose bool) (string, error
 		return "", fmt.Errorf("harden config: config is not a JSON object")
 	}
 
-	dedupeFoldedKeys(cfg)
+	// Read forceProxy BEFORE dedupeFoldedKeys so a provider key like
+	// "ForceProxy": false cannot sort ahead of the app's "forceProxy": true
+	// and silently drop it.
 	forceProxy, err := forceProxyOptIn(cfg)
 	if err != nil {
 		return "", err
 	}
+	dedupeFoldedKeys(cfg)
 	keepAllowedBlocks(cfg)
 	if err := validateOutbounds(cfg); err != nil {
+		return "", err
+	}
+	if err := validateRulePaths(cfg); err != nil {
+		return "", err
+	}
+	if err := validateNoEnvRefs(cfg); err != nil {
 		return "", err
 	}
 	dropOutboundReverse(cfg)
@@ -159,6 +171,7 @@ func hardenConfig(configJson string, p proxyParams, verbose bool) (string, error
 		}
 	}
 	dropDNSHazards(cfg)
+	clampResourceLimits(cfg)
 	ensureTrafficCounters(cfg)
 
 	cfg["inbounds"] = localInbounds(p)

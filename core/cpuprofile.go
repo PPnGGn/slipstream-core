@@ -27,6 +27,9 @@ var (
 // be a thread that cannot wait. Read it with `go tool pprof -top`; run the
 // traffic that is being measured while it samples.
 func WriteCPUProfile(dir, name string, seconds int) (string, error) {
+	if err := RequireDebug(); err != nil {
+		return "", err
+	}
 	if seconds < 1 || seconds > maxCPUProfileSeconds {
 		return "", fmt.Errorf("cpu profile: %d seconds, want 1 to %d", seconds, maxCPUProfileSeconds)
 	}
@@ -39,8 +42,8 @@ func WriteCPUProfile(dir, name string, seconds int) (string, error) {
 		if err := pprof.StartCPUProfile(w); err != nil {
 			return err
 		}
+		defer pprof.StopCPUProfile()
 		time.Sleep(time.Duration(seconds) * time.Second)
-		pprof.StopCPUProfile()
 		return nil
 	})
 }

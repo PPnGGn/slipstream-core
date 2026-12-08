@@ -19,10 +19,15 @@ import (
 	"slipstream-core/winvpn"
 )
 
+// dllSearchErr records any failure of HardenDLLSearch during startup so
+// cmdRunService can fail closed before serving as SYSTEM.
+var dllSearchErr error
+
 // platformInit runs first in main. The way DLLs are searched for is narrowed
 // before anything can be loaded by the search it replaces.
 func platformInit() {
 	if err := winvpn.HardenDLLSearch(); err != nil {
+		dllSearchErr = err
 		fmt.Fprintf(os.Stderr, "could not narrow the DLL search path: %v\n", err)
 	}
 }
@@ -100,6 +105,10 @@ func cmdRunService(stderr io.Writer) int {
 	if isService, err := svc.IsWindowsService(); err != nil || !isService {
 		fmt.Fprintln(stderr, "run-service is started by the service manager; to run the service in a window use: serve")
 		return 2
+	}
+	if dllSearchErr != nil {
+		fmt.Fprintf(stderr, "run-service: refusing to start with unhardened DLL search path: %v\n", dllSearchErr)
+		return 1
 	}
 	if err := winvpn.RunService(winvpn.ServiceOptions()); err != nil {
 		fmt.Fprintf(stderr, "run-service: %v\n", err)
@@ -201,7 +210,17 @@ func cmdCtl(args []string, stdout, stderr io.Writer, stop <-chan struct{}) int {
 		return 2
 	}
 
-	conn, err := winvpn.DialPipe(*pipe, *timeout)
+	var (
+		conn interface {
+			io.ReadWriteCloser
+		}
+		err error
+	)
+	if method == "import_geo" {
+		conn, err = winvpn.DialPipeForGeoImport(*pipe, *timeout)
+	} else {
+		conn, err = winvpn.DialPipe(*pipe, *timeout)
+	}
 	if err != nil {
 		fmt.Fprintf(stderr, "cannot reach the service on %s (is it running?): %v\n", winvpn.PipePath(*pipe), err)
 		return 1

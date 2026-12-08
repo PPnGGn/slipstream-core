@@ -2,6 +2,7 @@ package core
 
 import (
 	"fmt"
+	"net/url"
 	"sort"
 	"strings"
 	"unicode"
@@ -334,19 +335,33 @@ func dropRoutingHazards(cfg map[string]any) {
 
 // forceProxyOptIn reads the top-level opt-in of the provider config, which the
 // app sets when the user asks that nothing but the proxy carries the traffic.
-// It is read before keepAllowedBlocks removes the key, and it is removed from
-// what reaches xray either way. A value that is neither true nor false is an
-// error: reading it as off would leave the leak the user asked to close.
+// It MUST run before dedupeFoldedKeys: every key matching "forceProxy" under
+// Unicode case folding is inspected and removed, any null or non-boolean value
+// is an error, and if multiple spellings disagree (e.g. a provider's
+// "ForceProxy": false alongside the app's "forceProxy": true) any true wins
+// (fail-closed).
 func forceProxyOptIn(cfg map[string]any) (bool, error) {
-	raw, ok := getFold(cfg, "forceProxy")
-	if !ok || raw == nil {
-		return false, nil
+	var keys []string
+	for k := range cfg {
+		if strings.EqualFold(k, "forceProxy") {
+			keys = append(keys, k)
+		}
 	}
-	on, ok := raw.(bool)
-	if !ok {
-		return false, fmt.Errorf("harden config: forceProxy is %v, not true or false", raw)
+	sort.Strings(keys)
+
+	enabled := false
+	for _, k := range keys {
+		raw := cfg[k]
+		delete(cfg, k)
+		on, ok := raw.(bool)
+		if !ok {
+			return false, fmt.Errorf("harden config: %s is %v, not true or false", k, raw)
+		}
+		if on {
+			enabled = true
+		}
 	}
-	return on, nil
+	return enabled, nil
 }
 
 // forceRoutingThroughProxy makes every route of a config that opted in leave
@@ -408,6 +423,11 @@ func forceRoutingThroughProxy(cfg map[string]any) error {
 		outbounds[0] = proxy
 	}
 
+	hardenDNSOutboundsForForceProxy(outbounds, proxyTag)
+	if err := hardenDNSServersForForceProxy(cfg); err != nil {
+		return err
+	}
+
 	rawRouting, _ := getFold(cfg, "routing")
 	routing, ok := rawRouting.(map[string]any)
 	if !ok {
@@ -418,6 +438,7 @@ func forceRoutingThroughProxy(cfg map[string]any) error {
 	if !ok {
 		return nil
 	}
+	balancers := indexBalancers(routing)
 	for _, raw := range rules {
 		rule, ok := raw.(map[string]any)
 		if !ok {
@@ -427,13 +448,137 @@ func forceRoutingThroughProxy(cfg map[string]any) error {
 			deleteKey(rule, "outboundTag")
 			rule["outboundTag"] = proxyTag
 		}
-		if tag, ok := stringFold(rule, "balancerTag"); ok && balancerReachesDirect(routing, tag, direct) {
+		if tag, ok := stringFold(rule, "balancerTag"); ok && balancerMapReachesDirect(balancers, tag, direct) {
 			deleteKey(rule, "balancerTag")
 			deleteKey(rule, "outboundTag")
 			rule["outboundTag"] = proxyTag
 		}
 	}
 	return nil
+}
+
+// hardenDNSOutboundsForForceProxy prevents a dns outbound from dialing an
+// upstream directly outside the proxy (via rewriteServer, legacy
+// nonIPQuery:"skip", rules with action:"direct", or own-link fallback).
+// A/AAAA queries continue to be hijacked to xray's DNS client, and non-IP
+// queries are rejected locally without dialing.
+func hardenDNSOutboundsForForceProxy(outbounds []any, proxyTag string) {
+	for _, raw := range outbounds {
+		o, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		proto, _ := stringFold(o, "protocol")
+		if !strings.EqualFold(proto, "dns") {
+			continue
+		}
+		if rawSettings, ok := getFold(o, "settings"); ok {
+			if settings, ok := rawSettings.(map[string]any); ok {
+				for _, field := range []string{
+					"address", "port", "network",
+					"rewriteAddress", "rewritePort", "rewriteNetwork",
+					"rules", "nonIPQuery", "blockTypes",
+				} {
+					deleteKey(settings, field)
+				}
+			}
+		}
+		sockopt := objectFold(objectFold(o, "streamSettings"), "sockopt")
+		deleteKey(sockopt, "dialerProxy")
+		sockopt["dialerProxy"] = proxyTag
+	}
+}
+
+// hardenDNSServersForForceProxy rewrites +local DNS servers (which bypass
+// xray's router and dial directly from the device) to their proxied equivalents
+// and removes local-only servers (localhost, quic+local, etc.). If a dns block
+// is present and no proxied server remains, it fails closed because xray's
+// app/dns silently adds a localhost client when servers is empty.
+func hardenDNSServersForForceProxy(cfg map[string]any) error {
+	rawDNS, ok := getFold(cfg, "dns")
+	if !ok || rawDNS == nil {
+		return nil
+	}
+	dnsObj, ok := rawDNS.(map[string]any)
+	if !ok {
+		return nil
+	}
+	var serversKey string
+	for k := range dnsObj {
+		if strings.EqualFold(k, "servers") {
+			serversKey = k
+			break
+		}
+	}
+	if serversKey == "" {
+		return fmt.Errorf("harden config: forceProxy is set and dns block has no servers")
+	}
+	servers, ok := dnsObj[serversKey].([]any)
+	if !ok {
+		return fmt.Errorf("harden config: forceProxy is set and dns.servers is not a list")
+	}
+
+	kept := make([]any, 0, len(servers))
+	for _, item := range servers {
+		switch s := item.(type) {
+		case string:
+			rewritten, keep := rewriteForceProxyDNSAddr(s)
+			if keep {
+				kept = append(kept, rewritten)
+			}
+		case map[string]any:
+			var addrKey string
+			for k := range s {
+				if strings.EqualFold(k, "address") {
+					addrKey = k
+					break
+				}
+			}
+			if addrKey == "" {
+				continue
+			}
+			addrStr, ok := s[addrKey].(string)
+			if !ok {
+				continue
+			}
+			rewritten, keep := rewriteForceProxyDNSAddr(addrStr)
+			if keep {
+				s[addrKey] = rewritten
+				kept = append(kept, s)
+			}
+		}
+	}
+	if len(kept) == 0 {
+		return fmt.Errorf("harden config: forceProxy is set and dns.servers has no proxied server left")
+	}
+	dnsObj[serversKey] = kept
+	return nil
+}
+
+// rewriteForceProxyDNSAddr converts a direct-dialing +local DNS URL into its
+// router-dispatched form when xray supports one, or reports keep=false for
+// local-only resolvers (localhost, quic+local, udp+local, etc.).
+func rewriteForceProxyDNSAddr(addr string) (string, bool) {
+	trimmed := strings.TrimSpace(addr)
+	if strings.EqualFold(trimmed, "localhost") {
+		return "", false
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Scheme == "" {
+		return addr, true
+	}
+	lowerScheme := strings.ToLower(u.Scheme)
+	if !strings.HasSuffix(lowerScheme, "+local") {
+		return addr, true
+	}
+	base := strings.TrimSuffix(lowerScheme, "+local")
+	switch base {
+	case "https", "h2c", "tcp":
+		return base + trimmed[len(u.Scheme):], true
+	default:
+		// quic+local, udp+local, etc. have no proxied equivalent in xray.
+		return "", false
+	}
 }
 
 // stringFold reads the string stored in m under name, ignoring the case of the
@@ -493,36 +638,48 @@ func pickProxyOutbound(outbounds []any) (map[string]any, int) {
 	return nil, 0
 }
 
-// balancerReachesDirect reports whether the balancer with the given tag could
-// send traffic to a direct outbound, by a selector (a prefix match, as xray
-// selects) or by its fallback.
-func balancerReachesDirect(routing map[string]any, tag string, direct map[string]bool) bool {
+// indexBalancers maps balancer tag -> balancer object once so
+// forceRoutingThroughProxy checks rules in O(rules + balancers) instead of
+// scanning all balancers for every rule.
+func indexBalancers(routing map[string]any) map[string]map[string]any {
 	rawBalancers, _ := getFold(routing, "balancers")
 	balancers, ok := rawBalancers.([]any)
-	if !ok {
-		return false
+	if !ok || len(balancers) == 0 {
+		return nil
 	}
+	byTag := make(map[string]map[string]any, len(balancers))
 	for _, raw := range balancers {
 		b, ok := raw.(map[string]any)
 		if !ok {
 			continue
 		}
-		if t, _ := stringFold(b, "tag"); t != tag {
-			continue
+		tag, _ := stringFold(b, "tag")
+		if _, exists := byTag[tag]; !exists {
+			byTag[tag] = b
 		}
-		if fallback, ok := stringFold(b, "fallbackTag"); ok && direct[fallback] {
-			return true
-		}
-		for _, selector := range selectorList(b) {
-			for d := range direct {
-				if strings.HasPrefix(d, selector) {
-					return true
-				}
-			}
-		}
+	}
+	return byTag
+}
+
+// balancerMapReachesDirect reports whether the balancer with the given tag
+// could send traffic to a direct outbound, by a selector (a prefix match, as
+// xray selects) or by its fallback.
+func balancerMapReachesDirect(balancers map[string]map[string]any, tag string, direct map[string]bool) bool {
+	b, ok := balancers[tag]
+	if !ok {
+		// No such balancer: xray fails to route such a rule, it cannot reach direct.
 		return false
 	}
-	// No such balancer: xray fails to route such a rule, it cannot reach direct.
+	if fallback, ok := stringFold(b, "fallbackTag"); ok && direct[fallback] {
+		return true
+	}
+	for _, selector := range selectorList(b) {
+		for d := range direct {
+			if strings.HasPrefix(d, selector) {
+				return true
+			}
+		}
+	}
 	return false
 }
 
@@ -555,6 +712,276 @@ func dropDNSHazards(cfg map[string]any) {
 		deleteKey(dns, "script")
 		deleteKey(dns, "useSystemHosts")
 	})
+}
+
+// validateRulePaths refuses ext:, ext-ip:, ext-domain: and ext-site: geodata
+// tokens anywhere xray calls geodata.ParseDomainRule(s) or ParseIPRules: those
+// prefixes pass an arbitrary relative or absolute path (including "../") to
+// filesystem.OpenAsset.
+func validateRulePaths(cfg map[string]any) error {
+	var firstErr error
+	checkField := func(obj map[string]any, fields ...string) {
+		for _, field := range fields {
+			if firstErr != nil {
+				return
+			}
+			if raw, ok := getFold(obj, field); ok {
+				firstErr = checkRuleList(raw)
+			}
+		}
+	}
+
+	forEachObject(cfg, []string{"routing", "rules", "[]"}, func(rule map[string]any) {
+		checkField(rule, "domain", "domains", "ip", "sourceIP", "source")
+	})
+	forEachObject(cfg, []string{"dns", "servers", "[]"}, func(srv map[string]any) {
+		checkField(srv, "domains", "expectedIPs", "expectIPs", "unexpectedIPs")
+	})
+	forEachObject(cfg, []string{"dns", "hosts"}, func(hosts map[string]any) {
+		for key := range hosts {
+			if firstErr != nil {
+				return
+			}
+			firstErr = checkRuleToken(key)
+		}
+	})
+	forEachObject(cfg, []string{"outbounds", "[]", "settings", "rules", "[]"}, func(rule map[string]any) {
+		checkField(rule, "domain")
+	})
+	return firstErr
+}
+
+func checkRuleList(raw any) error {
+	switch v := raw.(type) {
+	case string:
+		for _, part := range strings.Split(v, ",") {
+			if err := checkRuleToken(part); err != nil {
+				return err
+			}
+		}
+	case []any:
+		for _, item := range v {
+			if s, ok := item.(string); ok {
+				if err := checkRuleToken(s); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func checkRuleToken(tok string) error {
+	s := strings.TrimSpace(tok)
+	for strings.HasPrefix(s, "!") {
+		s = strings.TrimSpace(s[1:])
+	}
+	lower := strings.ToLower(s)
+	for _, prefix := range []string{"ext:", "ext-ip:", "ext-domain:", "ext-site:"} {
+		if strings.HasPrefix(lower, prefix) {
+			return fmt.Errorf("harden config: external geodata rule %q is not allowed", tok)
+		}
+	}
+	return nil
+}
+
+// validateNoEnvRefs refuses xray's "env:VAR" address and port expansion
+// (infra/conf/common.go) anywhere in outbounds, dns or routing so a provider
+// config cannot read process environment variables or smuggle addresses past
+// validation.
+func validateNoEnvRefs(cfg map[string]any) error {
+	var firstErr error
+	setErr := func(err error) {
+		if firstErr == nil && err != nil {
+			firstErr = err
+		}
+	}
+
+	// Outbound settings and streamSettings can carry Address/Port/PortList at
+	// several nesting levels (vnext, servers, downloadSettings, dns rules).
+	forEachObject(cfg, []string{"outbounds", "[]"}, func(outbound map[string]any) {
+		if firstErr != nil {
+			return
+		}
+		if raw, ok := getFold(outbound, "settings"); ok {
+			setErr(walkNoEnvFields(raw, 0))
+		}
+		if raw, ok := getFold(outbound, "streamSettings"); ok {
+			setErr(walkNoEnvFields(raw, 0))
+		}
+	})
+	if firstErr != nil {
+		return firstErr
+	}
+
+	// Routing rules accept PortList in port and sourcePort.
+	forEachObject(cfg, []string{"routing", "rules", "[]"}, func(rule map[string]any) {
+		if firstErr != nil {
+			return
+		}
+		for _, field := range []string{"port", "sourcePort"} {
+			if raw, ok := getFold(rule, field); ok {
+				if s, ok := raw.(string); ok && strings.Contains(s, "env:") {
+					setErr(fmt.Errorf("harden config: env: reference in routing.%s is not allowed", field))
+					return
+				}
+			}
+		}
+	})
+	if firstErr != nil {
+		return firstErr
+	}
+
+	// DNS block: servers (string or object), clientIp, hosts values.
+	forEachObject(cfg, []string{"dns"}, func(dns map[string]any) {
+		if firstErr != nil {
+			return
+		}
+		if s, ok := stringFold(dns, "clientIp"); ok && strings.HasPrefix(s, "env:") {
+			setErr(fmt.Errorf("harden config: env: reference in dns.clientIp is not allowed"))
+			return
+		}
+		if rawServers, ok := getFold(dns, "servers"); ok {
+			if servers, ok := rawServers.([]any); ok {
+				for _, item := range servers {
+					switch v := item.(type) {
+					case string:
+						if strings.HasPrefix(v, "env:") {
+							setErr(fmt.Errorf("harden config: env: reference in dns.servers is not allowed"))
+							return
+						}
+					case map[string]any:
+						for _, field := range []string{"address", "clientIp"} {
+							if s, ok := stringFold(v, field); ok && strings.HasPrefix(s, "env:") {
+								setErr(fmt.Errorf("harden config: env: reference in dns.servers.%s is not allowed", field))
+								return
+							}
+						}
+					}
+				}
+			}
+		}
+		if rawHosts, ok := getFold(dns, "hosts"); ok {
+			if hosts, ok := rawHosts.(map[string]any); ok {
+				for _, val := range hosts {
+					switch v := val.(type) {
+					case string:
+						if strings.HasPrefix(v, "env:") {
+							setErr(fmt.Errorf("harden config: env: reference in dns.hosts is not allowed"))
+							return
+						}
+					case []any:
+						for _, elem := range v {
+							if s, ok := elem.(string); ok && strings.HasPrefix(s, "env:") {
+								setErr(fmt.Errorf("harden config: env: reference in dns.hosts is not allowed"))
+								return
+							}
+						}
+					}
+				}
+			}
+		}
+	})
+	return firstErr
+}
+
+const maxEnvWalkDepth = 12
+
+func walkNoEnvFields(node any, depth int) error {
+	if depth > maxEnvWalkDepth {
+		return nil
+	}
+	switch v := node.(type) {
+	case map[string]any:
+		for k, val := range v {
+			if s, ok := val.(string); ok {
+				switch {
+				case strings.EqualFold(k, "address"),
+					strings.EqualFold(k, "rewriteAddress"),
+					strings.EqualFold(k, "server"),
+					strings.EqualFold(k, "clientIp"):
+					if strings.HasPrefix(s, "env:") {
+						return fmt.Errorf("harden config: env: reference in %s is not allowed", k)
+					}
+				case strings.EqualFold(k, "port"),
+					strings.EqualFold(k, "rewritePort"),
+					strings.EqualFold(k, "qType"):
+					if strings.Contains(s, "env:") {
+						return fmt.Errorf("harden config: env: reference in %s is not allowed", k)
+					}
+				}
+			}
+			if err := walkNoEnvFields(val, depth+1); err != nil {
+				return err
+			}
+		}
+	case []any:
+		for _, item := range v {
+			if err := walkNoEnvFields(item, depth+1); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// clampResourceLimits bounds provider-supplied per-connection bufferSize and
+// fakedns poolSize to prevent memory exhaustion (critical on iOS's 50 MB
+// Jetsam budget). An unset bufferSize is left untouched so xray keeps its
+// arm64 default of 4 KB; negative/zero values (which disable xray's buffer
+// size limit) are removed so the default applies.
+func clampResourceLimits(cfg map[string]any) {
+	forEachObject(cfg, []string{"policy", "levels"}, func(levels map[string]any) {
+		for _, rawLevel := range levels {
+			level, ok := rawLevel.(map[string]any)
+			if !ok {
+				continue
+			}
+			for k, rawVal := range level {
+				if !strings.EqualFold(k, "bufferSize") {
+					continue
+				}
+				n, ok := rawVal.(float64)
+				if !ok {
+					continue
+				}
+				if n <= 0 {
+					delete(level, k)
+				} else if n > float64(maxPolicyBufferSizeKB) {
+					level[k] = float64(maxPolicyBufferSizeKB)
+				}
+			}
+		}
+	})
+
+	clampPool := func(fd map[string]any) {
+		for k, rawVal := range fd {
+			if !strings.EqualFold(k, "poolSize") {
+				continue
+			}
+			n, ok := rawVal.(float64)
+			if !ok {
+				continue
+			}
+			if n < 0 {
+				delete(fd, k)
+			} else if n > float64(maxFakeDNSPoolSize) {
+				fd[k] = float64(maxFakeDNSPoolSize)
+			}
+		}
+	}
+	if rawFD, ok := getFold(cfg, "fakedns"); ok {
+		switch v := rawFD.(type) {
+		case map[string]any:
+			clampPool(v)
+		case []any:
+			for _, item := range v {
+				if fd, ok := item.(map[string]any); ok {
+					clampPool(fd)
+				}
+			}
+		}
+	}
 }
 
 // forEachStreamSettings calls visit on every streamSettings of every outbound

@@ -1040,3 +1040,128 @@ func TestHardenConfigDropsDNSScriptAndSystemHosts(t *testing.T) {
 		t.Errorf("dns.StaticHosts = %v, want empty (system hosts must not be loaded)", dc.StaticHosts)
 	}
 }
+
+// ext:, ext-ip:, ext-domain: and ext-site: tokens pass arbitrary paths (with
+// ../) to xray's filesystem.OpenAsset. All of them — even negated with '!' or
+// embedded in comma-separated StringLists or dns.hosts keys — must be rejected.
+func TestHardenConfigRejectsExtRulePaths(t *testing.T) {
+	cases := map[string]string{
+		"routing_domain_ext":       `{"outbounds":[{"protocol":"freedom","tag":"d"}],"routing":{"rules":[{"type":"field","domain":["ext:../secret.dat:foo"],"outboundTag":"d"}]}}`,
+		"routing_domain_neg_ext":   `{"outbounds":[{"protocol":"freedom","tag":"d"}],"routing":{"rules":[{"type":"field","domain":["!ext:../secret.dat:foo"],"outboundTag":"d"}]}}`,
+		"routing_domains_ext_site": `{"outbounds":[{"protocol":"freedom","tag":"d"}],"routing":{"rules":[{"type":"field","domains":["EXT-SITE:../secret.dat:foo"],"outboundTag":"d"}]}}`,
+		"routing_domain_csv":       `{"outbounds":[{"protocol":"freedom","tag":"d"}],"routing":{"rules":[{"type":"field","domain":"google.com,ext-domain:../x:y","outboundTag":"d"}]}}`,
+		"routing_ip_ext_ip":        `{"outbounds":[{"protocol":"freedom","tag":"d"}],"routing":{"rules":[{"type":"field","ip":["ext-ip:../x:y"],"outboundTag":"d"}]}}`,
+		"routing_sourceip_ext":     `{"outbounds":[{"protocol":"freedom","tag":"d"}],"routing":{"rules":[{"type":"field","sourceIP":["!ext:../x:y"],"outboundTag":"d"}]}}`,
+		"routing_source_ext":       `{"outbounds":[{"protocol":"freedom","tag":"d"}],"routing":{"rules":[{"type":"field","source":["ext:../x:y"],"outboundTag":"d"}]}}`,
+		"dns_server_domains":       `{"outbounds":[{"protocol":"freedom","tag":"d"}],"dns":{"servers":[{"address":"1.1.1.1","domains":["ext:../x:y"]}]}}`,
+		"dns_server_expectedIPs":   `{"outbounds":[{"protocol":"freedom","tag":"d"}],"dns":{"servers":[{"address":"1.1.1.1","expectedIPs":["ext-ip:../x:y"]}]}}`,
+		"dns_server_expectIPs":     `{"outbounds":[{"protocol":"freedom","tag":"d"}],"dns":{"servers":[{"address":"1.1.1.1","expectIPs":["ext:../x:y"]}]}}`,
+		"dns_server_unexpectedIPs": `{"outbounds":[{"protocol":"freedom","tag":"d"}],"dns":{"servers":[{"address":"1.1.1.1","unexpectedIPs":["!ext-ip:../x:y"]}]}}`,
+		"dns_hosts_key":            `{"outbounds":[{"protocol":"freedom","tag":"d"}],"dns":{"hosts":{"ext:../x:y":"1.2.3.4"}}}`,
+		"dns_outbound_rule":        `{"outbounds":[{"protocol":"dns","tag":"dns-out","settings":{"rules":[{"action":"drop","domain":["ext:../x:y"]}]}}]}`,
+	}
+	for name, cfg := range cases {
+		t.Run(name, func(t *testing.T) {
+			if _, err := hardenConfig(cfg, proxyParams{}, false); err == nil {
+				t.Errorf("%s: hardenConfig accepted ext rule token", name)
+			}
+		})
+	}
+
+	// Normal geosite:/geoip: rules must keep passing.
+	valid := `{"outbounds":[{"protocol":"freedom","tag":"d"}],"routing":{"rules":[{"type":"field","domain":["geosite:category-ads-all","!geosite:cn"],"ip":["geoip:private"],"outboundTag":"d"}]}}`
+	if _, err := hardenConfig(valid, proxyParams{}, false); err != nil {
+		t.Errorf("hardenConfig rejected valid geosite/geoip rules: %v", err)
+	}
+}
+
+// xray's Address and PortList JSON decoders expand "env:VAR" from the process
+// environment. Provider configs must never read process environment variables.
+func TestHardenConfigRejectsEnvReferences(t *testing.T) {
+	cases := map[string]string{
+		"outbound_address":     `{"outbounds":[{"protocol":"vless","tag":"p","settings":{"address":"env:SECRET","port":443}}]}`,
+		"outbound_vnext_addr":  `{"outbounds":[{"protocol":"vless","tag":"p","settings":{"vnext":[{"address":"env:SECRET","port":443}]}}]}`,
+		"outbound_server_addr": `{"outbounds":[{"protocol":"socks","tag":"p","settings":{"servers":[{"address":"env:SECRET","port":1080}]}}]}`,
+		"outbound_port_env":    `{"outbounds":[{"protocol":"vless","tag":"p","settings":{"address":"1.2.3.4","port":"env:PORT"}}]}`,
+		"stream_dl_addr":       `{"outbounds":[{"protocol":"vless","tag":"p","streamSettings":{"network":"xhttp","xhttpSettings":{"downloadSettings":{"address":"env:SECRET"}}}}]}`,
+		"routing_rule_port":    `{"outbounds":[{"protocol":"freedom","tag":"d"}],"routing":{"rules":[{"type":"field","port":"env:PORT","outboundTag":"d"}]}}`,
+		"routing_src_port":     `{"outbounds":[{"protocol":"freedom","tag":"d"}],"routing":{"rules":[{"type":"field","sourcePort":"100-env:PORT","outboundTag":"d"}]}}`,
+		"dns_server_string":    `{"outbounds":[{"protocol":"freedom","tag":"d"}],"dns":{"servers":["env:DNS"]}}`,
+		"dns_server_obj":       `{"outbounds":[{"protocol":"freedom","tag":"d"}],"dns":{"servers":[{"address":"env:DNS"}]}}`,
+		"dns_client_ip":        `{"outbounds":[{"protocol":"freedom","tag":"d"}],"dns":{"clientIp":"env:IP"}}`,
+		"dns_hosts_value":      `{"outbounds":[{"protocol":"freedom","tag":"d"}],"dns":{"hosts":{"example.com":"env:IP"}}}`,
+		"dns_outbound_qtype":   `{"outbounds":[{"protocol":"dns","tag":"d","settings":{"rules":[{"action":"drop","qType":"env:QT"}]}}]}`,
+	}
+	for name, cfg := range cases {
+		t.Run(name, func(t *testing.T) {
+			if _, err := hardenConfig(cfg, proxyParams{}, false); err == nil {
+				t.Errorf("%s: hardenConfig accepted env: reference", name)
+			}
+		})
+	}
+}
+
+func TestHardenConfigEnforcesConfigSizeLimit(t *testing.T) {
+	orig := maxConfigBytes
+	maxConfigBytes = 256
+	t.Cleanup(func() { maxConfigBytes = orig })
+
+	big := `{"outbounds":[{"protocol":"freedom","tag":"` + strings.Repeat("a", 300) + `"}]}`
+	if _, err := hardenConfig(big, proxyParams{}, false); err == nil {
+		t.Fatal("hardenConfig accepted config exceeding maxConfigBytes")
+	}
+}
+
+// Provider policy.levels.*.bufferSize and fakedns.poolSize must be clamped
+// above (and negative/zero bufferSize stripped so xray uses its safe default),
+// while leaving an unset bufferSize untouched so arm64 keeps its 4 KB default.
+func TestHardenConfigClampsPolicyBufferSizeAndFakeDNSPoolSize(t *testing.T) {
+	const cfg = `{
+		"outbounds": [{"protocol": "freedom", "tag": "direct"}],
+		"policy": {"levels": {
+			"0": {"bufferSize": 99999, "connIdle": 60},
+			"1": {"bufferSize": -1},
+			"2": {"bufferSize": 0},
+			"3": {"bufferSize": 16},
+			"8": {"connIdle": 120}
+		}},
+		"fakedns": [
+			{"ipPool": "198.18.0.0/15", "poolSize": 1000000},
+			{"ipPool": "fc00::/18", "poolSize": 256}
+		]
+	}`
+
+	out, err := hardenConfig(cfg, proxyParams{}, false)
+	if err != nil {
+		t.Fatalf("hardenConfig: %v", err)
+	}
+	var after map[string]any
+	if err := json.Unmarshal([]byte(out), &after); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+
+	levels := after["policy"].(map[string]any)["levels"].(map[string]any)
+	if got := levels["0"].(map[string]any)["bufferSize"]; got != float64(maxPolicyBufferSizeKB) {
+		t.Errorf("level 0 bufferSize = %v, want %d", got, maxPolicyBufferSizeKB)
+	}
+	if _, ok := levels["1"].(map[string]any)["bufferSize"]; ok {
+		t.Errorf("level 1 negative bufferSize survived: %v", levels["1"])
+	}
+	if _, ok := levels["2"].(map[string]any)["bufferSize"]; ok {
+		t.Errorf("level 2 zero bufferSize survived: %v", levels["2"])
+	}
+	if got := levels["3"].(map[string]any)["bufferSize"]; got != float64(16) {
+		t.Errorf("level 3 bufferSize = %v, want 16", got)
+	}
+	if _, ok := levels["8"].(map[string]any)["bufferSize"]; ok {
+		t.Errorf("level 8 unset bufferSize must stay unset (preserve arm64 4 KB default): %v", levels["8"])
+	}
+
+	fakedns := after["fakedns"].([]any)
+	if got := fakedns[0].(map[string]any)["poolSize"]; got != float64(maxFakeDNSPoolSize) {
+		t.Errorf("fakedns[0].poolSize = %v, want %d", got, maxFakeDNSPoolSize)
+	}
+	if got := fakedns[1].(map[string]any)["poolSize"]; got != float64(256) {
+		t.Errorf("fakedns[1].poolSize = %v, want 256", got)
+	}
+}

@@ -21,10 +21,20 @@ func sha256Hex(b []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
+func goBin() string {
+	if p, err := exec.LookPath("go"); err == nil {
+		return p
+	}
+	if _, err := os.Stat("/usr/local/go/bin/go"); err == nil {
+		return "/usr/local/go/bin/go"
+	}
+	return "go"
+}
+
 // installedRoot is the GOROOT of the toolchain that runs the tests.
 func installedRoot(t *testing.T) string {
 	t.Helper()
-	out, err := exec.Command("go", "env", "GOROOT").Output()
+	out, err := exec.Command(goBin(), "env", "GOROOT").Output()
 	if err != nil {
 		t.Fatalf("go env GOROOT: %v", err)
 	}
@@ -312,6 +322,38 @@ func TestPrepareCopiesAgainForAnotherGoVersion(t *testing.T) {
 	}
 	if got := strings.SplitN(string(read(t, filepath.Join(dest, "VERSION"))), "\n", 2)[0]; got != "go1.27.4" {
 		t.Errorf("VERSION of the copy is %q", got)
+	}
+}
+
+func TestPrepareRefusesDestEqualOrInsideSrc(t *testing.T) {
+	src := fakeRoot(t, "go1.27.3", installedOriginal(t))
+	for _, badDest := range []string{src, filepath.Join(src, "nested")} {
+		if _, err := Prepare(src, badDest); err == nil {
+			t.Errorf("Prepare(%q, %q) succeeded, want refusal", src, badDest)
+		}
+	}
+}
+
+func TestPrepareRebuildsWhenPatchedFileTampered(t *testing.T) {
+	src := fakeRoot(t, "go1.27.3", installedOriginal(t))
+	dest := filepath.Join(t.TempDir(), "go")
+	if _, err := Prepare(src, dest); err != nil {
+		t.Fatal(err)
+	}
+	// Tamper with a patched file while leaving the stamp file untouched.
+	target := filepath.Join(dest, filepath.FromSlash(RelPath))
+	if err := os.WriteFile(target, []byte("// tampered\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	created, err := Prepare(src, dest)
+	if err != nil {
+		t.Fatalf("Prepare after tampering: %v", err)
+	}
+	if !created {
+		t.Fatal("Prepare returned created=false despite tampered patched file")
+	}
+	if got := read(t, target); !bytes.Equal(got, Replacement()) {
+		t.Error("tampered file was not restored by Prepare")
 	}
 }
 

@@ -36,6 +36,7 @@ func (h serviceHandler) Execute(_ []string, requests <-chan svc.ChangeRequest, s
 		}
 		return false, 1
 	}
+	defer func() { _ = app.Close() }()
 	status <- svc.Status{State: svc.Running, Accepts: svc.AcceptStop | svc.AcceptShutdown}
 
 	for req := range requests {

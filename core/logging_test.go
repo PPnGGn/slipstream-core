@@ -72,3 +72,23 @@ func TestXrayForwarderFiltersDebugBuild(t *testing.T) {
 		}
 	}
 }
+
+func TestLogInfoAndErrorRedactInRelease(t *testing.T) {
+	got := through(t, false, func() {
+		LogInfo("connecting to 93.184.216.34:443", "core")
+		LogError("failed to dial secret.example:443: refused", "core")
+	})
+	out := got.all()
+	for _, secret := range []string{"93.184.216.34", "secret.example"} {
+		if out == "" || indexString(out, secret) >= 0 {
+			t.Errorf("release LogInfo/LogError leaked %q:\n%s", secret, out)
+		}
+	}
+
+	gotDebug := through(t, true, func() {
+		LogInfo("connecting to 93.184.216.34:443", "core")
+	})
+	if indexString(gotDebug.all(), "93.184.216.34:443") < 0 {
+		t.Errorf("debug LogInfo lost destination:\n%s", gotDebug.all())
+	}
+}

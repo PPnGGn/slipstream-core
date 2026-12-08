@@ -781,3 +781,53 @@ func TestControllerCloseStopsARunningSession(t *testing.T) {
 		t.Errorf("the core was stopped %d times", stop)
 	}
 }
+
+func TestControllerStartRefusedAfterClose(t *testing.T) {
+	engine := newFakeEngine()
+	c, _ := newTestController(engine, nil)
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Start(sysproxyParams()); err == nil {
+		t.Fatal("Start succeeded after Controller.Close()")
+	}
+}
+
+func TestControllerStopClearsLastStartCredentials(t *testing.T) {
+	engine := newFakeEngine()
+	c, _ := newTestController(engine, nil)
+	if _, err := c.Start(sysproxyParams()); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	c.mu.Lock()
+	cfg := c.lastStart.ConfigJSON
+	c.mu.Unlock()
+	if cfg != "" {
+		t.Errorf("lastStart.ConfigJSON retained after clean Stop: %q", cfg)
+	}
+}
+
+func TestControllerStopReleasesOrphanedGuardWhenHolding(t *testing.T) {
+	tun := &fakeTun{holding: true}
+	c, _ := newTestController(newFakeEngine(), tun)
+	if err := c.Stop(); err != nil {
+		t.Fatalf("Stop with orphaned guard: %v", err)
+	}
+	if _, stops := tun.calls(); stops != 1 {
+		t.Errorf("tun.Stop called %d times, want 1 to release orphaned guard", stops)
+	}
+}
+
+func TestControllerStatusErrorRedactsDestinationsInRelease(t *testing.T) {
+	engine := newFakeEngine()
+	engine.startErr = errors.New("dial tcp 93.184.216.34:443: refused")
+	c, _ := newTestController(engine, nil)
+
+	_, _ = c.Start(sysproxyParams())
+	if got := c.Status().Error; got == "" || got == engine.startErr.Error() {
+		t.Errorf("Status.Error in release leaked address: %q", got)
+	}
+}

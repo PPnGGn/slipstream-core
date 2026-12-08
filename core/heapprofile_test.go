@@ -2,6 +2,7 @@ package core
 
 import (
 	"compress/gzip"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -32,7 +33,26 @@ func TestDumpFileName(t *testing.T) {
 	}
 }
 
+func enableDebugForTest(t *testing.T) {
+	t.Helper()
+	SetVerboseLogs(true)
+	t.Cleanup(func() { SetVerboseLogs(false) })
+}
+
+func TestWriteDumpsRequireDebug(t *testing.T) {
+	SetVerboseLogs(false)
+	t.Cleanup(func() { SetVerboseLogs(false) })
+	dir := t.TempDir()
+	if _, err := WriteHeapProfile(dir, "denied"); !errors.Is(err, ErrDebugOnly) {
+		t.Errorf("WriteHeapProfile in release = %v, want ErrDebugOnly", err)
+	}
+	if _, err := WriteGoroutineDump(dir, "denied"); !errors.Is(err, ErrDebugOnly) {
+		t.Errorf("WriteGoroutineDump in release = %v, want ErrDebugOnly", err)
+	}
+}
+
 func TestWriteHeapProfile(t *testing.T) {
+	enableDebugForTest(t)
 	dir := t.TempDir()
 	path, err := WriteHeapProfile(dir, "test")
 	if err != nil {
@@ -65,6 +85,7 @@ func parkForDump(started chan<- struct{}, release <-chan struct{}) {
 }
 
 func TestWriteGoroutineDump(t *testing.T) {
+	enableDebugForTest(t)
 	started, release := make(chan struct{}), make(chan struct{})
 	go parkForDump(started, release)
 	defer close(release)
@@ -92,6 +113,7 @@ func TestWriteGoroutineDump(t *testing.T) {
 }
 
 func TestWriteDumpsBadInput(t *testing.T) {
+	enableDebugForTest(t)
 	for kind, write := range map[string]func(dir, name string) (string, error){
 		"heap":       WriteHeapProfile,
 		"goroutines": WriteGoroutineDump,
@@ -106,10 +128,17 @@ func TestWriteDumpsBadInput(t *testing.T) {
 }
 
 func TestWriteDumpModeAndSymlinkProtection(t *testing.T) {
+	enableDebugForTest(t)
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX file modes and unprivileged symlinks are Unix-only")
 	}
 	dir := t.TempDir()
+	// Pre-create the destination with overly loose permissions; atomic
+	// temp+rename must replace it with a 0600 file.
+	preexisting := filepath.Join(dir, "goroutines-perm.txt")
+	if err := os.WriteFile(preexisting, []byte("stale"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	path, err := WriteGoroutineDump(dir, "perm")
 	if err != nil {
 		t.Fatalf("WriteGoroutineDump: %v", err)

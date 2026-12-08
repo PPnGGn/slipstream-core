@@ -8,7 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"reflect"
 	"strconv"
+	"sync"
 	"syscall"
 
 	"github.com/tailscale/wf"
@@ -49,8 +51,8 @@ func (g guardObjects) owns(r *wf.Rule) bool {
 	return r.Sublayer == g.sublayer || r.Provider == g.provider
 }
 
-// theGuard is the guard of this service.
-func theGuard() guardObjects {
+// theGuard is the guard of this service, cached once since the plan is static.
+var theGuard = sync.OnceValue(func() guardObjects {
 	set := guardObjects{provider: guardProvider, sublayer: guardSublayer}
 	seen := map[wf.RuleID]bool{}
 	for _, ipv6 := range []bool{false, true} {
@@ -68,7 +70,7 @@ func theGuard() guardObjects {
 		}
 	}
 	return set
-}
+})
 
 // guardRuleSet is the guard as filters: the rules of planGuard, one per layer,
 // with ids that are the same every time (guardRuleID).
@@ -238,14 +240,40 @@ func installGuard(opts TunOptions) (g *guard, adopted bool, err error) {
 
 	rules, err := guardRuleSet(opts.IPv6, appID)
 	if err != nil {
+		if !adopted {
+			_ = releaseGuardFrom(sess, theGuard())
+		}
 		_ = g.Close()
 		return nil, false, err
 	}
+
+	// Inspect existing rules before adding so that if an adopted rule differs
+	// (e.g. the service binary moved, changing its ALE AppID), we replace it
+	// cleanly instead of keeping a stale permit that blocks the service itself.
+	existingByID := map[wf.RuleID]*wf.Rule{}
+	if adopted {
+		if listed, listErr := sess.Rules(); listErr == nil {
+			for _, r := range listed {
+				if theGuard().owns(r) {
+					existingByID[r.ID] = r
+				}
+			}
+		}
+	}
+
 	wanted := map[wf.RuleID]bool{}
 	for _, wr := range rules {
 		wanted[wr.ID] = true
-		// A rule left by an earlier run is the same rule: the id says so.
+		if prev, ok := existingByID[wr.ID]; ok {
+			if guardRulesMatch(prev, wr) {
+				continue
+			}
+			_ = sess.DeleteRule(wr.ID)
+		}
 		if err := sess.AddRule(wr); err != nil && !alreadyThere(err) {
+			if !adopted {
+				_ = releaseGuardFrom(sess, theGuard())
+			}
 			_ = g.Close()
 			return nil, false, fmt.Errorf("add the guard rule %q: %w", wr.Name, err)
 		}
@@ -264,6 +292,13 @@ func installGuard(opts TunOptions) (g *guard, adopted bool, err error) {
 		}
 	}
 	return g, adopted, nil
+}
+
+func guardRulesMatch(a, b *wf.Rule) bool {
+	if a.Layer != b.Layer || a.Sublayer != b.Sublayer || a.Action != b.Action || a.HardAction != b.HardAction {
+		return false
+	}
+	return reflect.DeepEqual(a.Conditions, b.Conditions)
 }
 
 // guardInSystem says whether the rules of the persistent guard are there. A

@@ -50,7 +50,7 @@ IOS_GOROOT := $(CURDIR)/.toolchain/ios-go
 WINDOWS_OUT := bin/slipstream-service.exe
 
 build-windows:
-	GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -ldflags="$(LDFLAGS)" -trimpath -o $(WINDOWS_OUT) ./desktop
+	GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -ldflags="$(LDFLAGS)" -trimpath -o "$(WINDOWS_OUT)" ./desktop
 
 # `make check` is what CI runs: formatting, vet, the tests under the race
 # detector, known vulnerabilities reachable from our code, and staticcheck. The
@@ -66,7 +66,9 @@ check: check-fmt vet vet-windows test vuln lint secrets
 # Nor third_party/: copies of other people's packages, kept as they were written
 # (third_party/wf/PATCHES.md lists what was changed).
 check-fmt:
-	@unformatted="$$(gofmt -l $$(find . -name '*.go' -not -path './.toolchain/*' -not -path './third_party/*'))"; \
+	@set -e; \
+	files="$$(find . -name '*.go' -not -path './.toolchain/*' -not -path './third_party/*')"; \
+	unformatted="$$(gofmt -l $$files)"; \
 	if [ -n "$$unformatted" ]; then echo "gofmt needs to be run on:"; echo "$$unformatted"; exit 1; fi
 
 test:
@@ -81,7 +83,7 @@ lint:
 bind: bind-android bind-ios
 
 bind-android:
-	gomobile bind -ldflags="$(LDFLAGS)" -trimpath -target=$(ANDROID_TARGETS) -androidapi 21 -javapkg com.slipstream -o $(AAR_OUT) ./android
+	gomobile bind -ldflags="$(LDFLAGS)" -trimpath -target=$(ANDROID_TARGETS) -androidapi 21 -javapkg com.slipstream -o "$(AAR_OUT)" ./android
 
 ios-toolchain:
 	go run ./toolchain/cmd/iosgoroot -src "$$(go env GOROOT)" -dest "$(IOS_GOROOT)"
@@ -98,8 +100,8 @@ ios-toolchain:
 # gomobile runs the `go` it finds.
 bind-ios: ios-toolchain
 	PATH="$(IOS_GOROOT)/bin:$$PATH" GOROOT="$(IOS_GOROOT)" GOTOOLCHAIN=local \
-		gomobile bind -ldflags="$(LDFLAGS)" -trimpath -target=ios -o $(IOS_XCFRAMEWORK_OUT) ./ios
-	@for plist in $(IOS_XCFRAMEWORK_OUT)/*/*.framework/Info.plist; do \
+		gomobile bind -ldflags="$(LDFLAGS)" -trimpath -target=ios -o "$(IOS_XCFRAMEWORK_OUT)" ./ios
+	@for plist in "$(IOS_XCFRAMEWORK_OUT)"/*/*.framework/Info.plist; do \
 		plutil -replace MinimumOSVersion -string "15.0" "$$plist"; \
 	done
 
@@ -114,6 +116,8 @@ vet:
 # them is caught here, before the Windows job (which also runs their tests).
 vet-windows:
 	GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go vet ./winvpn/ ./desktop/ ./core/
+	GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go vet -composites=false github.com/tailscale/wf
+	GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go test -c -o /dev/null github.com/tailscale/wf
 
 tidy:
 	go mod tidy
@@ -132,7 +136,7 @@ check-xray-pin:
 		echo "check out slipstream-georules next to this repo or pass RULES_DIR=<path>"; exit 1; \
 	fi
 	@here=$$(grep -E '^\s+github.com/xtls/xray-core ' go.mod | awk '{print $$2}'); \
-	there=$$(grep -E '^\s+github.com/xtls/xray-core ' $(RULES_DIR)/go.mod | awk '{print $$2}'); \
+	there=$$(grep -E '^\s+github.com/xtls/xray-core ' "$(RULES_DIR)/go.mod" | awk '{print $$2}'); \
 	if [ -z "$$here" ] || [ -z "$$there" ]; then \
 		echo "check-xray-pin: could not read the xray-core pin from one of the go.mod files"; exit 1; \
 	fi; \

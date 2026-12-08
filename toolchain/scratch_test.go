@@ -217,6 +217,58 @@ func TestStreamsWithABodyCostLittleInTheCopy(t *testing.T) {
 	}
 }
 
+// xray-core's XHTTP (splithttp) transport instantiates golang.org/x/net/http2.Transport
+// directly rather than net/http.Transport. On Go 1.27+ with x/net >= v0.62,
+// x/net/http2 wraps net/http's internal HTTP/2 client (transport_wrap.go), so
+// the 16 KB cap in our copied GOROOT covers XHTTP H2 as well. This verifies
+// that empirically and catches any future Go or x/net change that stops
+// wrapping and re-exposes the 512 KB scratch buffers.
+func TestXNetHTTP2StreamsWithABodyCostLittleInTheCopy(t *testing.T) {
+	if testing.Short() {
+		t.Skip("copies the whole toolchain and builds a program")
+	}
+	repoDir, err := filepath.Abs("..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	progPath := filepath.Join(t.TempDir(), "main.go")
+	if err := os.WriteFile(progPath, []byte(xnetStreamsProgram), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	growth := func(goroot string) int {
+		t.Helper()
+		cmd := exec.Command(filepath.Join(goroot, "bin", "go"), "run", progPath)
+		cmd.Dir = repoDir
+		cmd.Env = append(os.Environ(), "GOROOT="+goroot, "GOTOOLCHAIN=local", "GOFLAGS=")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("%s: %v\n%s", goroot, err, out)
+		}
+		var n int
+		if _, err := fmt.Sscanf(strings.TrimSpace(string(out)), "growth=%d", &n); err != nil {
+			t.Fatalf("output of the program: %q", out)
+		}
+		return n
+	}
+
+	stock := growth(installedRoot(t))
+	dest := filepath.Join(t.TempDir(), "go")
+	if _, err := Prepare(installedRoot(t), dest); err != nil {
+		t.Fatal(err)
+	}
+	copied := growth(dest)
+
+	t.Logf("x/net/http2 live heap grew by %.1f MB with 20 open streams in the stock toolchain, %.1f MB in the copy",
+		float64(stock)/1e6, float64(copied)/1e6)
+	if stock < 8<<20 {
+		t.Errorf("stock toolchain (x/net/http2): %d bytes, want at least 8 MB", stock)
+	}
+	if copied > 4<<20 {
+		t.Errorf("copy (x/net/http2): %d bytes, want under 4 MB (check if x/net/http2 stopped wrapping net/http)", copied)
+	}
+}
+
 // An upload through the HTTP/2 client of the copy still arrives whole: 5 MB in
 // chunks that are not a multiple of the frame size, a body of unknown length.
 func TestUploadThroughTheCopyArrivesWhole(t *testing.T) {
@@ -376,5 +428,96 @@ func main() {
 		os.Exit(1)
 	}
 	fmt.Println("OK")
+}
+`
+
+const xnetStreamsProgram = `package main
+
+import (
+	"crypto/tls"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"runtime"
+	"sync"
+
+	"golang.org/x/net/http2"
+)
+
+func live() uint64 {
+	runtime.GC()
+	runtime.GC()
+	var m runtime.MemStats
+	runtime.ReadMemStats(&m)
+	return m.HeapAlloc
+}
+
+func main() {
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(200)
+		w.(http.Flusher).Flush()
+		io.Copy(io.Discard, r.Body)
+	}))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+
+	client := &http.Client{
+		Transport: &http2.Transport{
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+		},
+	}
+
+	pr, pw := io.Pipe()
+	go func() { pw.Write([]byte("x")); pw.Close() }()
+	resp, err := client.Post(srv.URL, "text/plain", pr)
+	if err != nil {
+		fmt.Println("warm-up:", err)
+		os.Exit(1)
+	}
+	if resp.ProtoMajor != 2 {
+		fmt.Println("not HTTP/2:", resp.Proto)
+		os.Exit(1)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	base := live()
+
+	const n = 20
+	var opened, written sync.WaitGroup
+	writers := make([]*io.PipeWriter, n)
+	resps := make([]*http.Response, n)
+	errs := make([]error, n)
+	for i := 0; i < n; i++ {
+		pr, pw := io.Pipe()
+		writers[i] = pw
+		req, _ := http.NewRequest("POST", srv.URL, pr)
+		opened.Add(1)
+		written.Add(1)
+		go func(i int) {
+			defer opened.Done()
+			resps[i], errs[i] = client.Do(req)
+		}(i)
+		go func(pw *io.PipeWriter) {
+			defer written.Done()
+			pw.Write([]byte("x"))
+		}(pw)
+	}
+	opened.Wait()
+	written.Wait()
+	for _, err := range errs {
+		if err != nil {
+			fmt.Println("stream:", err)
+			os.Exit(1)
+		}
+	}
+	grown := live()
+	for i := 0; i < n; i++ {
+		writers[i].Close()
+		resps[i].Body.Close()
+	}
+	fmt.Printf("growth=%d\n", int64(grown)-int64(base))
 }
 `

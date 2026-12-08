@@ -111,9 +111,15 @@ func flushLogs() {
 	<-done
 }
 
-// LogInfo and LogError send a line of the core itself to the handler.
-func LogInfo(message, source string)  { emitLog("info", message, source) }
-func LogError(message, source string) { emitLog("error", message, source) }
+// LogInfo and LogError send a line of the core itself to the handler,
+// redacting destination addresses in release builds just like the xray and
+// tun2socks forwarders do.
+func LogInfo(message, source string) {
+	emitLog("info", releaseSafe(message, verboseLogs.Load()), source)
+}
+func LogError(message, source string) {
+	emitLog("error", releaseSafe(message, verboseLogs.Load()), source)
+}
 
 // verboseLogs raises xray and tun2socks to info for debug builds. The app sets
 // it before Start from its own debuggable flag, so a release build can't turn

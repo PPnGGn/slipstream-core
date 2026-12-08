@@ -3,6 +3,7 @@
 package winvpn
 
 import (
+	"errors"
 	"fmt"
 	"os"
 
@@ -98,6 +99,9 @@ func enableFirewall(tunnelLUID uint64, opts FirewallOptions) (*firewall, error) 
 // never cut and the blocks of the session are never lifted in between: a
 // reconnect of a held tunnel goes through here.
 func (f *firewall) setTunnelLUID(tunnelLUID uint64) error {
+	if f == nil || f.sess == nil {
+		return errors.New("firewall session is closed")
+	}
 	for i := range f.added {
 		if !f.added[i].rule.Tunnel {
 			continue

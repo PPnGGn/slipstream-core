@@ -82,6 +82,11 @@ func destinationOf(md *M.Metadata, network xnet.Network) xnet.Destination {
 	}
 }
 
+// tcpIdleTimeout closes silent bridged TCP connections so stalled/blackholed
+// flows cannot hold 512 KB–2 MB of gVisor TCP buffers indefinitely. Declared
+// as a var so tests can use a short duration.
+var tcpIdleTimeout = 300 * time.Second
+
 // DialContext implements proxy.Proxy.
 func (p *xrayProxy) DialContext(ctx context.Context, md *M.Metadata) (net.Conn, error) {
 	if err := ctx.Err(); err != nil {
@@ -97,7 +102,7 @@ func (p *xrayProxy) DialContext(ctx context.Context, md *M.Metadata) (net.Conn, 
 		cancel()
 		return nil, err
 	}
-	return &cancelConn{Conn: conn, cancel: cancel}, nil
+	return newCancelConn(conn, cancel, tcpIdleTimeout), nil
 }
 
 // DialUDP implements proxy.Proxy.
@@ -114,16 +119,96 @@ func (p *xrayProxy) DialUDP(md *M.Metadata) (net.PacketConn, error) {
 	return &idlePacketConn{PacketConn: pc, cancel: cancel}, nil
 }
 
-// cancelConn ends the context of the connection when it is closed.
+// cancelConn ends the context of the connection when it is closed, forwards
+// TCP half-close (CloseWrite / CloseRead) to the underlying xray connection,
+// and closes silent connections after idleTimeout so stalled flows cannot pin
+// gVisor TCP buffers forever.
 type cancelConn struct {
 	net.Conn
-	cancel context.CancelFunc
+	cancel      context.CancelFunc
+	idleTimeout time.Duration
+	lastActive  atomic.Int64
+
+	mu        sync.Mutex
+	closed    bool
+	timer     *time.Timer
+	closeOnce sync.Once
+	closeErr  error
+}
+
+func newCancelConn(conn net.Conn, cancel context.CancelFunc, idleTimeout time.Duration) *cancelConn {
+	c := &cancelConn{
+		Conn:        conn,
+		cancel:      cancel,
+		idleTimeout: idleTimeout,
+	}
+	if idleTimeout > 0 {
+		c.lastActive.Store(time.Now().UnixNano())
+		c.mu.Lock()
+		c.timer = time.AfterFunc(idleTimeout, c.checkIdle)
+		c.mu.Unlock()
+	}
+	return c
+}
+
+func (c *cancelConn) checkIdle() {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
+	remaining := c.idleTimeout - time.Since(time.Unix(0, c.lastActive.Load()))
+	if remaining > 0 {
+		c.timer.Reset(remaining)
+		c.mu.Unlock()
+		return
+	}
+	c.mu.Unlock()
+	_ = c.Close()
+}
+
+func (c *cancelConn) Read(b []byte) (int, error) {
+	n, err := c.Conn.Read(b)
+	if n > 0 && c.idleTimeout > 0 {
+		c.lastActive.Store(time.Now().UnixNano())
+	}
+	return n, err
+}
+
+func (c *cancelConn) Write(b []byte) (int, error) {
+	n, err := c.Conn.Write(b)
+	if n > 0 && c.idleTimeout > 0 {
+		c.lastActive.Store(time.Now().UnixNano())
+	}
+	return n, err
+}
+
+func (c *cancelConn) CloseWrite() error {
+	if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return nil
+}
+
+func (c *cancelConn) CloseRead() error {
+	if cr, ok := c.Conn.(interface{ CloseRead() error }); ok {
+		return cr.CloseRead()
+	}
+	return nil
 }
 
 func (c *cancelConn) Close() error {
-	err := c.Conn.Close()
-	c.cancel()
-	return err
+	c.mu.Lock()
+	c.closed = true
+	if c.timer != nil {
+		c.timer.Stop()
+	}
+	c.mu.Unlock()
+	c.closeOnce.Do(func() {
+		c.closeErr = c.Conn.Close()
+		c.cancel()
+	})
+	return c.closeErr
 }
 
 // idleTimeoutError is what a read returns when its deadline has passed.
@@ -133,27 +218,31 @@ func (idleTimeoutError) Error() string   { return "i/o timeout" }
 func (idleTimeoutError) Timeout() bool   { return true }
 func (idleTimeoutError) Temporary() bool { return true }
 
-// idlePacketConn gives xray's UDP connection what it lacks: read deadlines. Its
-// own SetReadDeadline does nothing, so a session would never idle out and the
-// relay's timeout would not work.
+// idlePacketConn gives xray's UDP connection what it lacks: read/write
+// deadlines. Its own SetReadDeadline does nothing, so a session would never
+// idle out and a direct caller's timeout would not work.
 //
-// The deadline is armed on a timer that closes the connection when it fires. The
-// relay moves the deadline forward with every datagram in either direction, so
-// a deadline that passes means the session has been idle for the whole timeout
-// and is over; closing is what the relay does next anyway. A read cut short by
-// it reports a timeout, not the closed connection.
+// The deadline is armed on a timer that closes the connection when it fires.
+// Once Close() has been called, SetReadDeadline/SetWriteDeadline refuse to
+// re-arm the timer so no stale timer can fire after teardown.
 type idlePacketConn struct {
 	net.PacketConn
 	cancel context.CancelFunc
 
-	mu      sync.Mutex
-	timer   *time.Timer
-	expired atomic.Bool
+	mu        sync.Mutex
+	closed    bool
+	timer     *time.Timer
+	expired   atomic.Bool
+	closeOnce sync.Once
+	closeErr  error
 }
 
 func (c *idlePacketConn) SetReadDeadline(t time.Time) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.closed {
+		return net.ErrClosed
+	}
 	if t.IsZero() {
 		if c.timer != nil {
 			c.timer.Stop()
@@ -169,11 +258,21 @@ func (c *idlePacketConn) SetReadDeadline(t time.Time) error {
 	return nil
 }
 
-func (c *idlePacketConn) SetDeadline(t time.Time) error { return c.SetReadDeadline(t) }
+func (c *idlePacketConn) SetWriteDeadline(t time.Time) error { return c.SetReadDeadline(t) }
+func (c *idlePacketConn) SetDeadline(t time.Time) error      { return c.SetReadDeadline(t) }
 
 func (c *idlePacketConn) expire() {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
+	c.mu.Unlock()
 	c.expired.Store(true)
-	_ = c.PacketConn.Close()
+	c.closeOnce.Do(func() {
+		c.closeErr = c.PacketConn.Close()
+		c.cancel()
+	})
 }
 
 func (c *idlePacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
@@ -186,11 +285,14 @@ func (c *idlePacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 
 func (c *idlePacketConn) Close() error {
 	c.mu.Lock()
+	c.closed = true
 	if c.timer != nil {
 		c.timer.Stop()
 	}
 	c.mu.Unlock()
-	err := c.PacketConn.Close()
-	c.cancel()
-	return err
+	c.closeOnce.Do(func() {
+		c.closeErr = c.PacketConn.Close()
+		c.cancel()
+	})
+	return c.closeErr
 }

@@ -279,7 +279,9 @@ func fromFilter0(array **fwpmFilter0, num uint32, layerTypes layerTypes) ([]*Rul
 			r.Provider = ProviderID(*rule.ProviderKey)
 		}
 		if rule.EffectiveWeight.Type == dataTypeUint64 {
-			r.Weight = **(**uint64)(unsafe.Pointer(&rule.EffectiveWeight.Value))
+			if wp := *(**uint64)(unsafe.Pointer(&rule.EffectiveWeight.Value)); wp != nil {
+				r.Weight = *wp
+			}
 		}
 		if r.Action == ActionCalloutTerminating || r.Action == ActionCalloutInspection || r.Action == ActionCalloutUnknown {
 			r.Callout = rule.Action.GUID
@@ -307,7 +309,18 @@ func fromFilter0(array **fwpmFilter0, num uint32, layerTypes layerTypes) ([]*Rul
 	return ret, nil
 }
 
+const maxFilterConditions = 4096
+
 func fromCondition0(condArray *fwpmFilterCondition0, num uint32, fieldTypes fieldTypes) ([]*Match, error) {
+	if num == 0 {
+		return nil, nil
+	}
+	if condArray == nil {
+		return nil, fmt.Errorf("nil filter condition array with count %d", num)
+	}
+	if num > maxFilterConditions {
+		return nil, fmt.Errorf("filter condition count %d exceeds limit %d", num, maxFilterConditions)
+	}
 	var conditions []fwpmFilterCondition0
 	sh := (*reflect.SliceHeader)(unsafe.Pointer(&conditions))
 	sh.Cap = int(num)
@@ -353,7 +366,11 @@ func fromValue0(v *fwpValue0, ftype reflect.Type) (interface{}, error) {
 		}
 		return u, nil
 	case dataTypeUint64:
-		return **(**uint64)(unsafe.Pointer(&v.Value)), nil
+		p := *(**uint64)(unsafe.Pointer(&v.Value))
+		if p == nil {
+			return nil, fmt.Errorf("nil uint64 value pointer")
+		}
+		return *p, nil
 	case dataTypeByteArray16:
 		var ret [16]byte
 		copy(ret[:], fromBytes(v.Value, 16))
@@ -391,6 +408,9 @@ func fromValue0(v *fwpValue0, ftype reflect.Type) (interface{}, error) {
 
 func parseV4AddrAndMask(v *uintptr) netip.Prefix {
 	v4 := *(**fwpV4AddrAndMask)(unsafe.Pointer(v))
+	if v4 == nil {
+		return netip.Prefix{}
+	}
 	ip := netip.AddrFrom4([4]byte{uint8(v4.Addr >> 24), uint8(v4.Addr >> 16), uint8(v4.Addr >> 8), uint8(v4.Addr)})
 	bits := 32 - bits.TrailingZeros32(v4.Mask)
 	return netip.PrefixFrom(ip, bits)
@@ -398,6 +418,9 @@ func parseV4AddrAndMask(v *uintptr) netip.Prefix {
 
 func parseV6AddrAndMask(v *uintptr) netip.Prefix {
 	v6 := *(**fwpV6AddrAndMask)(unsafe.Pointer(v))
+	if v6 == nil {
+		return netip.Prefix{}
+	}
 	return netip.PrefixFrom(netip.AddrFrom16(v6.Addr).Unmap(), int(v6.PrefixLength))
 }
 
@@ -405,6 +428,9 @@ func parseSID(v *uintptr) (*windows.SID, error) {
 	// TODO: export IsValidSid in x/sys/windows so we can vaguely
 	// verify this pointer.
 	sid := *(**windows.SID)(unsafe.Pointer(v))
+	if sid == nil {
+		return nil, fmt.Errorf("nil SID pointer")
+	}
 	// Copy the SID into Go memory.
 	dsid, err := sid.Copy()
 	if err != nil {
@@ -416,13 +442,24 @@ func parseSID(v *uintptr) (*windows.SID, error) {
 func parseSecurityDescriptor(v *uintptr) (*windows.SECURITY_DESCRIPTOR, error) {
 	// The security descriptor is embedded in the API response as
 	// a byte slice.
-	bb := fromByteBlob(*(**fwpByteBlob)(unsafe.Pointer(v)))
+	blob := *(**fwpByteBlob)(unsafe.Pointer(v))
+	if blob == nil {
+		return nil, fmt.Errorf("nil security descriptor blob")
+	}
+	bb := fromByteBlob(blob)
+	// SECURITY_DESCRIPTOR_RELATIVE header is 20 bytes on Windows.
+	if len(bb) < 20 {
+		return nil, fmt.Errorf("security descriptor blob too short: %d bytes", len(bb))
+	}
 	relSD := (*windows.SECURITY_DESCRIPTOR)(unsafe.Pointer(&bb[0]))
 	return relSD, nil
 }
 
 func parseRange0(v *uintptr, ftype reflect.Type) (interface{}, error) {
 	r := *(**fwpRange0)(unsafe.Pointer(v))
+	if r == nil {
+		return nil, fmt.Errorf("nil range pointer")
+	}
 	from, err := fromValue0(&r.From, ftype)
 	if err != nil {
 		return nil, err
@@ -456,7 +493,7 @@ func fromBytes(bb uintptr, length int) []byte {
 // fromByteBlob extracts the bytes from bb and returns them as a
 // []byte that doesn't alias C memory.
 func fromByteBlob(bb *fwpByteBlob) []byte {
-	if bb == nil || bb.Size == 0 {
+	if bb == nil || bb.Size == 0 || bb.Data == nil {
 		return nil
 	}
 
@@ -470,7 +507,7 @@ func fromByteBlob(bb *fwpByteBlob) []byte {
 }
 
 func fromByteBlobToString(bb *fwpByteBlob) (string, error) {
-	if bb == nil || bb.Size == 0 {
+	if bb == nil || bb.Size == 0 || bb.Data == nil {
 		return "", nil
 	}
 	if bb.Size%2 != 0 {

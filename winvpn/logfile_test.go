@@ -91,3 +91,36 @@ func TestPathsAreUnderOneRoot(t *testing.T) {
 		t.Errorf("paths = %+v", p)
 	}
 }
+
+func TestRotatingFileRecoversAfterFailedRotate(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "service.log")
+	f, err := newRotatingFile(path, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+
+	if _, err := f.Write([]byte("123456789012345\n")); err != nil {
+		t.Fatal(err)
+	}
+	// Block rotation temporarily by putting a non-empty directory at path+".1"
+	// and making the log file unwritable after closing.
+	blocker := path + ".1"
+	if err := os.Mkdir(blocker, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(blocker, "hold"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Trigger failed rotate (Rename onto non-empty dir fails).
+	if _, err := f.Write([]byte("trigger rotation failure\n")); err == nil {
+		t.Fatal("Write succeeded despite blocked rotation target")
+	}
+	// Remove blocker; subsequent writes must recover cleanly instead of
+	// staying stuck on os.ErrClosed.
+	_ = os.RemoveAll(blocker)
+	if _, err := f.Write([]byte("recovered\n")); err != nil {
+		t.Fatalf("Write after rotation failure did not recover: %v", err)
+	}
+}

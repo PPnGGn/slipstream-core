@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"sync"
 	"time"
+
+	slipcore "slipstream-core/core"
 )
 
 // subscriberBuffer is how many events a subscriber may be behind by before it
@@ -34,6 +36,7 @@ type Controller struct {
 
 	// mu guards the fields below. It is taken before subMu, never after.
 	mu         sync.Mutex
+	closed     bool
 	status     StatusInfo
 	active     bool // the engine or the backend is up and has to be stopped
 	killSwitch bool
@@ -127,6 +130,9 @@ func (c *Controller) Status() StatusInfo {
 // setStatus replaces the state and tells the subscribers. Publishing under mu
 // keeps the events in the order the states came in.
 func (c *Controller) setStatus(s StatusInfo) {
+	if s.Error != "" {
+		s.Error = slipcore.RedactForRelease(s.Error)
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.status = s
@@ -165,8 +171,11 @@ func (c *Controller) Start(p StartParams) (string, error) {
 	defer c.opMu.Unlock()
 
 	c.mu.Lock()
-	state, wasActive, tunCalled, prevKillSwitch := c.status.State, c.active, c.tunCalled, c.killSwitch
+	closed, state, wasActive, tunCalled, prevKillSwitch := c.closed, c.status.State, c.active, c.tunCalled, c.killSwitch
 	c.mu.Unlock()
+	if closed {
+		return "", fmt.Errorf("%w: controller is closed", ErrBusy)
+	}
 	switch state {
 	case StateConnecting, StateConnected, StateDisconnecting:
 		return "", ErrBusy
@@ -331,14 +340,15 @@ func (c *Controller) stopLocked(lossReason string) error {
 	c.active = false
 	c.mu.Unlock()
 
-	// The backend is asked to stop when it is up, and also when a TUN start
-	// failed after it had put the guard into the system: Stop is the only thing
-	// that takes the guard down. tunCalled outranks the mode, because a failed
-	// tunnel may have left the guard behind whatever the current state says.
-	tunHeld := tunCalled || (active && mode == ModeTun)
+	// The backend is asked to stop when it is up, when a TUN start failed
+	// after it may have put the guard into the system, or when an orphaned
+	// persistent guard is still holding traffic in the system.
+	tunHeld := tunCalled || (active && mode == ModeTun) || (c.tun != nil && c.tun.Holding())
 	if !active && !tunHeld {
 		c.mu.Lock()
 		c.killSwitch = false
+		c.lastStart = StartParams{}
+		c.lastOpts = TunOptions{}
 		c.mu.Unlock()
 		if state != StateDisconnected {
 			c.setStatus(StatusInfo{State: StateDisconnected})
@@ -367,6 +377,8 @@ func (c *Controller) stopLocked(lossReason string) error {
 			c.tunCalled = false
 		}
 		c.killSwitch = false
+		c.lastStart = StartParams{}
+		c.lastOpts = TunOptions{}
 		c.mu.Unlock()
 	}
 	switch {
@@ -390,9 +402,12 @@ func (c *Controller) stopLocked(lossReason string) error {
 	return err
 }
 
-// Close stops the session and cuts off every subscriber. For the end of the
-// service.
+// Close stops the session, refuses future Starts, and cuts off every
+// subscriber. For the end of the service.
 func (c *Controller) Close() error {
+	c.mu.Lock()
+	c.closed = true
+	c.mu.Unlock()
 	err := c.Stop()
 	c.subMu.Lock()
 	for s := range c.subs {
@@ -520,7 +535,9 @@ func (c *Controller) reconnectLoop(cancel <-chan struct{}) {
 			c.mu.Lock()
 			again := c.tunnelLostAgain
 			c.tunnelLostAgain = false
-			c.active = true
+			if !again {
+				c.active = true
+			}
 			c.mu.Unlock()
 			if !again {
 				c.setStatus(StatusInfo{
@@ -549,7 +566,7 @@ func (c *Controller) reconnectLoop(cancel <-chan struct{}) {
 			Level:       "warning",
 			Source:      "winvpn",
 			TimestampMs: c.now().UnixMilli(),
-			Message:     fmt.Sprintf("reconnect attempt %d failed: %v", attempt+1, err),
+			Message:     slipcore.RedactForRelease(fmt.Sprintf("reconnect attempt %d failed: %v", attempt+1, err)),
 		}})
 		select {
 		case <-cancel:

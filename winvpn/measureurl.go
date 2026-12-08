@@ -1,8 +1,10 @@
 package winvpn
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"net/url"
 	"strings"
@@ -113,6 +115,148 @@ func checkMeasureName(host string) error {
 	}
 	if !letter {
 		return fmt.Errorf("%q is not a host name", host)
+	}
+	return nil
+}
+
+// checkMeasureHost validates a single host string (IP address or domain name)
+// extracted from a measurement config's outbound or DNS server settings.
+func checkMeasureHost(host string) error {
+	trimmed := strings.TrimSpace(host)
+	if trimmed == "" {
+		return nil
+	}
+	if strings.HasPrefix(trimmed, "env:") {
+		return fmt.Errorf("env: reference %q is not allowed in measurement config", host)
+	}
+	// Strip IPv6 brackets if present.
+	h := strings.TrimSuffix(strings.TrimPrefix(trimmed, "["), "]")
+	if addr, err := netip.ParseAddr(h); err == nil {
+		return checkMeasureAddr(addr.Unmap())
+	}
+	return checkMeasureName(h)
+}
+
+// checkMeasureConfig refuses a measurement config whose outbound server or DNS
+// server points at loopback, private/LAN/link-local/metadata addresses, local
+// hostnames, or env: expansions. The service runs as SYSTEM, so checking only
+// the probe URL is not enough: a socks/http/proxy outbound pointing at
+// 127.0.0.1 or 169.254.169.254 would still make the service dial a local host.
+func checkMeasureConfig(configJSON string) error {
+	var cfg map[string]any
+	if err := json.Unmarshal([]byte(configJSON), &cfg); err != nil || cfg == nil {
+		return errors.New("configJson must be a JSON object")
+	}
+
+	for key, val := range cfg {
+		switch {
+		case strings.EqualFold(key, "outbounds"):
+			list, _ := val.([]any)
+			for _, item := range list {
+				o, ok := item.(map[string]any)
+				if !ok {
+					continue
+				}
+				for k, v := range o {
+					if strings.EqualFold(k, "settings") || strings.EqualFold(k, "streamSettings") {
+						if err := walkMeasureAddresses(v, 0); err != nil {
+							return err
+						}
+					}
+				}
+			}
+		case strings.EqualFold(key, "dns"):
+			dnsObj, ok := val.(map[string]any)
+			if !ok {
+				continue
+			}
+			for k, v := range dnsObj {
+				if !strings.EqualFold(k, "servers") {
+					continue
+				}
+				servers, _ := v.([]any)
+				for _, item := range servers {
+					if err := checkMeasureDNSServer(item); err != nil {
+						return err
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func walkMeasureAddresses(node any, depth int) error {
+	if depth > 32 {
+		return errors.New("outbound settings nested too deeply")
+	}
+	switch v := node.(type) {
+	case map[string]any:
+		for k, val := range v {
+			if s, ok := val.(string); ok {
+				switch {
+				case strings.EqualFold(k, "address") || strings.EqualFold(k, "rewriteAddress") || strings.EqualFold(k, "server"):
+					if err := checkMeasureHost(s); err != nil {
+						return fmt.Errorf("outbound %s: %w", k, err)
+					}
+				case strings.EqualFold(k, "endpoint"):
+					host := s
+					if h, _, err := net.SplitHostPort(strings.TrimSpace(s)); err == nil {
+						host = h
+					}
+					if err := checkMeasureHost(host); err != nil {
+						return fmt.Errorf("outbound %s: %w", k, err)
+					}
+				}
+			}
+			if err := walkMeasureAddresses(val, depth+1); err != nil {
+				return err
+			}
+		}
+	case []any:
+		for _, item := range v {
+			if err := walkMeasureAddresses(item, depth+1); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func checkMeasureDNSServer(item any) error {
+	var addr string
+	switch v := item.(type) {
+	case string:
+		addr = v
+	case map[string]any:
+		for k, raw := range v {
+			if strings.EqualFold(k, "address") {
+				addr, _ = raw.(string)
+				break
+			}
+		}
+	}
+	trimmed := strings.TrimSpace(addr)
+	if trimmed == "" || strings.EqualFold(trimmed, "fakedns") || strings.EqualFold(trimmed, "localhost") {
+		return nil
+	}
+	if strings.HasPrefix(trimmed, "env:") {
+		return fmt.Errorf("dns server: env: reference is not allowed")
+	}
+	if strings.Contains(trimmed, "://") {
+		u, err := url.Parse(trimmed)
+		if err != nil {
+			return fmt.Errorf("dns server %q: %w", addr, err)
+		}
+		if host := u.Hostname(); host != "" {
+			if err := checkMeasureHost(host); err != nil {
+				return fmt.Errorf("dns server: %w", err)
+			}
+		}
+		return nil
+	}
+	if err := checkMeasureHost(trimmed); err != nil {
+		return fmt.Errorf("dns server: %w", err)
 	}
 	return nil
 }

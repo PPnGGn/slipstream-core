@@ -11,5 +11,11 @@ import "golang.org/x/sys/windows"
 // be loaded into a process that runs as SYSTEM. Call it first thing in main,
 // before anything is loaded.
 func HardenDLLSearch() error {
-	return windows.SetDefaultDllDirectories(windows.LOAD_LIBRARY_SEARCH_SYSTEM32 | windows.LOAD_LIBRARY_SEARCH_APPLICATION_DIR)
+	if err := windows.SetDefaultDllDirectories(windows.LOAD_LIBRARY_SEARCH_SYSTEM32 | windows.LOAD_LIBRARY_SEARCH_APPLICATION_DIR); err != nil {
+		// Best-effort fallback: remove CWD from the legacy DLL search order,
+		// while still returning the primary error so service startup can fail closed.
+		_ = windows.SetDllDirectory("")
+		return err
+	}
+	return nil
 }

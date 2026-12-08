@@ -69,14 +69,80 @@ func ListenPipe(name string) (net.Listener, error) {
 	})
 }
 
-// DialPipe connects to the pipe of the service, waiting up to timeout for it. The
-// client allows the service to take its identity (impersonation level): the
-// import of the geo bases needs it. go-winio's own default is the anonymous
-// level, which forbids it.
-func DialPipe(name string, timeout time.Duration) (net.Conn, error) {
+// verifyPipeOwner checks who owns the server end of a connected pipe before
+// the client sends a single byte. On Windows, ImpersonateNamedPipeClient fails
+// until the server reads data from the client, so checking owner SID here
+// defeats pipe squatting before either credentials or impersonation can be
+// abused. When strictService is true, only LocalSystem or Administrators are
+// trusted; otherwise the current user is also accepted (for dev `serve` and
+// unit tests).
+func verifyPipeOwner(conn net.Conn, strictService bool) error {
+	pipe, ok := conn.(interface{ Fd() uintptr })
+	if !ok {
+		return errors.New("pipe connection exposes no handle to verify server owner")
+	}
+	sd, err := windows.GetSecurityInfo(windows.Handle(pipe.Fd()), windows.SE_KERNEL_OBJECT, windows.OWNER_SECURITY_INFORMATION)
+	if err != nil {
+		return fmt.Errorf("read pipe owner: %w", err)
+	}
+	if sd == nil {
+		return errors.New("pipe has no security descriptor")
+	}
+	owner, _, err := sd.Owner()
+	if err != nil || owner == nil {
+		return fmt.Errorf("read pipe owner SID: %w", err)
+	}
+	if owner.IsWellKnown(windows.WinLocalSystemSid) || owner.IsWellKnown(windows.WinBuiltinAdministratorsSid) {
+		return nil
+	}
+	if !strictService {
+		if self, err := currentAccount(); err == nil && self != nil && owner.Equals(self) {
+			return nil
+		}
+	}
+	return fmt.Errorf("refusing untrusted pipe owned by %s", owner.String())
+}
+
+func dialPipeWith(name string, timeout time.Duration, impLevel winio.PipeImpLevel, strictService bool) (net.Conn, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	return winio.DialPipeAccessImpLevel(ctx, PipePath(name), windows.GENERIC_READ|windows.GENERIC_WRITE, winio.PipeImpLevelImpersonation)
+	conn, err := winio.DialPipeAccessImpLevel(ctx, PipePath(name), windows.GENERIC_READ|windows.GENERIC_WRITE, impLevel)
+	if err != nil {
+		return nil, err
+	}
+	if err := verifyPipeOwner(conn, strictService); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	return conn, nil
+}
+
+// DialPipe connects to the pipe of the service at identification level (no
+// impersonation) and verifies the pipe server owner before returning. Accepts
+// LocalSystem, Administrators, or the current user (for local `serve` / tests).
+func DialPipe(name string, timeout time.Duration) (net.Conn, error) {
+	return dialPipeWith(name, timeout, winio.PipeImpLevelIdentification, false)
+}
+
+// DialPipeForGeoImport connects to the pipe at impersonation level so the
+// service can open the user's geo files with the client's rights, after
+// verifying the pipe owner before any bytes are written.
+func DialPipeForGeoImport(name string, timeout time.Duration) (net.Conn, error) {
+	return dialPipeWith(name, timeout, winio.PipeImpLevelImpersonation, false)
+}
+
+// DialServicePipe connects to an installed Windows service pipe at
+// identification level, refusing any pipe not owned by LocalSystem or
+// Administrators.
+func DialServicePipe(name string, timeout time.Duration) (net.Conn, error) {
+	return dialPipeWith(name, timeout, winio.PipeImpLevelIdentification, true)
+}
+
+// DialServicePipeForGeoImport connects to an installed Windows service pipe at
+// impersonation level for import_geo, refusing any pipe not owned by
+// LocalSystem or Administrators.
+func DialServicePipeForGeoImport(name string, timeout time.Duration) (net.Conn, error) {
+	return dialPipeWith(name, timeout, winio.PipeImpLevelImpersonation, true)
 }
 
 // The id WTSGetActiveConsoleSessionId returns when nobody is signed in at the

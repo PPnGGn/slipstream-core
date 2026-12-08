@@ -223,3 +223,17 @@ func TestFreeMemoryHandsMemoryBackToOS(t *testing.T) {
 	FreeMemory()
 	waitHandedBack(t, before, 48<<20)
 }
+
+func TestSetGCTuningRejectsNegativeAndOverflowLimitMB(t *testing.T) {
+	slipcore.SetVerboseLogs(true)
+	t.Cleanup(func() {
+		slipcore.SetVerboseLogs(false)
+		_ = slipcore.SetGCTuning(25, 0)
+	})
+	if err := SetGCTuning(25, -1); err == nil {
+		t.Error("SetGCTuning accepted negative limitMB")
+	}
+	if err := SetGCTuning(25, math.MaxInt); err == nil {
+		t.Error("SetGCTuning accepted overflowing limitMB")
+	}
+}

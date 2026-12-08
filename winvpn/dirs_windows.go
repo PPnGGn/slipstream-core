@@ -127,6 +127,9 @@ var ownerOf = func(path string) (*windows.SID, error) {
 	if err != nil {
 		return nil, err
 	}
+	if sd == nil {
+		return nil, errors.New("nil security descriptor")
+	}
 	owner, _, err := sd.Owner()
 	return owner, err
 }

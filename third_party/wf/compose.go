@@ -454,8 +454,8 @@ func toUint16(a *arena, s string) *uint16 {
 
 	var sl []uint16
 	sh := (*reflect.SliceHeader)(unsafe.Pointer(&sl))
-	sh.Cap = len(s)
-	sh.Len = len(s)
+	sh.Cap = len(n)
+	sh.Len = len(n)
 	sh.Data = uintptr(ret)
 
 	copy(sl, n)

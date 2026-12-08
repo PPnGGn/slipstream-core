@@ -93,11 +93,18 @@ func startXrayWith(configJson string, assetDir string, params proxyParams) error
 		// Start stops at the first failing feature and leaves the earlier ones
 		// running.
 		_ = inst.Close()
+		if params.httpSocket != "" {
+			removeSocketFile(params.httpSocket)
+		}
 		return fmt.Errorf("%w: %w", errXrayStart, err)
 	}
 	if params.httpSocket != "" {
 		// Restrict the Unix socket to the owner regardless of process umask.
-		_ = os.Chmod(params.httpSocket, 0o600)
+		if err := os.Chmod(params.httpSocket, 0o600); err != nil {
+			_ = inst.Close()
+			removeSocketFile(params.httpSocket)
+			return fmt.Errorf("failed to restrict http proxy socket permissions: %w", err)
+		}
 	}
 
 	InstallLogForwarding()

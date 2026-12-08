@@ -40,6 +40,7 @@ func ServiceOptions() Options {
 // somebody at a console): the controller, the server on the pipe, the log file.
 type App struct {
 	ctl    *Controller
+	srv    *Server
 	l      interface{ Close() error }
 	logs   *rotatingFile
 	served chan struct{}
@@ -86,6 +87,7 @@ func Start(opts Options) (*App, error) {
 		serverOpts = append(serverOpts, WithAuthorizer(consoleUserOnly))
 	}
 	srv := NewServer(ctl, NewGeoImporter(opts.Paths.Assets), serverOpts...)
+	a.srv = srv
 	go func() {
 		defer close(a.served)
 		if err := srv.Serve(l); err != nil {
@@ -104,6 +106,9 @@ func (a *App) Close() error {
 		select {
 		case <-a.served:
 		case <-time.After(5 * time.Second):
+		}
+		if a.srv != nil {
+			a.srv.Close()
 		}
 		a.err = a.ctl.Close()
 		slipcore.SetLogHandler(nil)

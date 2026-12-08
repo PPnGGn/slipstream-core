@@ -2,7 +2,9 @@ package core
 
 import (
 	"errors"
+	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -312,4 +314,100 @@ func TestSessionStopWaitsForStart(t *testing.T) {
 		t.Fatalf("Stop: %v", err)
 	}
 	nothingRuns(t)
+}
+
+type stuckReadWriter struct {
+	unblock chan struct{}
+}
+
+func (s stuckReadWriter) Read([]byte) (int, error) {
+	<-s.unblock
+	return 0, errors.New("closed")
+}
+func (s stuckReadWriter) Write(b []byte) (int, error) { return len(b), nil }
+
+// stopTunIO must wait for endpoint and stack concurrently under a single ~2 s
+// timeout (not 2 s + 2 s sequentially) and must not hold ioMu while waiting.
+func TestStopTunIOUsesSingleTimeoutBudgetAndUnlocksMu(t *testing.T) {
+	startableProxy(t)
+	rw := stuckReadWriter{unblock: make(chan struct{})}
+	t.Cleanup(func() { close(rw.unblock) })
+	if err := startTunIO(rw); err != nil {
+		t.Fatalf("startTunIO: %v", err)
+	}
+
+	start := time.Now()
+	done := make(chan struct{})
+	go func() {
+		stopTunIO()
+		close(done)
+	}()
+
+	// While stopTunIO is waiting for the stuck reader, ioMu must NOT be held.
+	time.Sleep(100 * time.Millisecond)
+	acquired := make(chan struct{})
+	go func() {
+		ioMu.Lock()
+		ioMu.Unlock()
+		close(acquired)
+	}()
+	select {
+	case <-acquired:
+	case <-time.After(500 * time.Millisecond):
+		t.Error("stopTunIO held ioMu while waiting for stuck reader")
+	}
+
+	<-done
+	if took := time.Since(start); took > 3200*time.Millisecond {
+		t.Errorf("stopTunIO took %v, want single ~2s budget (not 4s sequential)", took)
+	}
+}
+
+type panickingTunnelHandler struct {
+	called atomic.Bool
+}
+
+func (h *panickingTunnelHandler) OnTunnelLost(string) {
+	h.called.Store(true)
+	panic("handler boom")
+}
+
+func TestReportTunnelLostRecoversHandlerPanic(t *testing.T) {
+	h := &panickingTunnelHandler{}
+	SetTunnelHandler(h)
+	t.Cleanup(func() { SetTunnelHandler(nil) })
+
+	reportTunnelLost("test loss")
+	if !h.called.Load() {
+		t.Fatal("OnTunnelLost was not called")
+	}
+}
+
+func TestSessionStartStop20CyclesNoGoroutineLeak(t *testing.T) {
+	t.Cleanup(func() { _ = Stop() })
+	// Warm up one cycle so package-level one-time goroutines (log delivery, etc.) exist.
+	if err := StartIO(hardenSample, eofReadWriter{}, ""); err != nil {
+		t.Fatalf("warm-up StartIO: %v", err)
+	}
+	if err := Stop(); err != nil {
+		t.Fatalf("warm-up Stop: %v", err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	runtime.GC()
+	before := runtime.NumGoroutine()
+
+	for i := range 20 {
+		if err := StartIO(hardenSample, eofReadWriter{}, ""); err != nil {
+			t.Fatalf("cycle %d StartIO: %v", i, err)
+		}
+		if err := Stop(); err != nil {
+			t.Fatalf("cycle %d Stop: %v", i, err)
+		}
+	}
+	time.Sleep(200 * time.Millisecond)
+	runtime.GC()
+	after := runtime.NumGoroutine()
+	if after > before+12 {
+		t.Errorf("goroutines grew from %d to %d over 20 Start/Stop cycles", before, after)
+	}
 }

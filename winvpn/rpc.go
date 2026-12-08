@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"sync"
 	"time"
 )
 
@@ -19,12 +20,14 @@ type GeoImporter interface {
 }
 
 const (
-	defaultMaxLine     = 16 << 20 // a config with a large rule set is a few MB
-	defaultIdleTimeout = 30 * time.Second
-	writeTimeout       = 10 * time.Second
-	minMeasureMs       = 1
-	maxMeasureMs       = 30_000
-	defaultMeasureMs   = 5_000
+	defaultMaxLine        = 16 << 20 // a config with a large rule set is a few MB
+	defaultIdleTimeout    = 30 * time.Second
+	defaultMaxConns       = 32
+	defaultMaxSubscribers = 16
+	writeTimeout          = 10 * time.Second
+	minMeasureMs          = 1
+	maxMeasureMs          = 30_000
+	defaultMeasureMs      = 5_000
 )
 
 // Server speaks the protocol of the app: one JSON object per line, a request
@@ -39,7 +42,15 @@ type Server struct {
 	geo       GeoImporter
 	maxLine   int
 	idle      time.Duration
+	maxConns  int
+	maxSubs   int
 	authorize func(net.Conn) error
+
+	mu         sync.Mutex
+	closed     bool
+	conns      map[net.Conn]struct{}
+	activeSubs int
+	wg         sync.WaitGroup
 }
 
 // ServerOption changes a Server; the tests use them to make limits small.
@@ -50,6 +61,12 @@ func WithMaxLine(n int) ServerOption { return func(s *Server) { s.maxLine = n } 
 
 // WithIdleTimeout sets how long a connection may stay silent before it is closed.
 func WithIdleTimeout(d time.Duration) ServerOption { return func(s *Server) { s.idle = d } }
+
+// WithMaxConns limits simultaneous RPC connections.
+func WithMaxConns(n int) ServerOption { return func(s *Server) { s.maxConns = n } }
+
+// WithMaxSubscribers limits simultaneous event subscribers.
+func WithMaxSubscribers(n int) ServerOption { return func(s *Server) { s.maxSubs = n } }
 
 // WithAuthorizer makes every connection pass fn before it is served, and a
 // connection fn refuses is closed with a "forbidden" answer (see ServeConn).
@@ -62,11 +79,56 @@ func WithAuthorizer(fn func(net.Conn) error) ServerOption {
 // NewServer makes a server for ctl. geo may be nil where geo import is not
 // available; the method then answers "not_supported".
 func NewServer(ctl *Controller, geo GeoImporter, opts ...ServerOption) *Server {
-	s := &Server{ctl: ctl, geo: geo, maxLine: defaultMaxLine, idle: defaultIdleTimeout}
+	s := &Server{
+		ctl:      ctl,
+		geo:      geo,
+		maxLine:  defaultMaxLine,
+		idle:     defaultIdleTimeout,
+		maxConns: defaultMaxConns,
+		maxSubs:  defaultMaxSubscribers,
+		conns:    map[net.Conn]struct{}{},
+	}
 	for _, opt := range opts {
 		opt(s)
 	}
 	return s
+}
+
+// Close stops accepting new connections, closes every active connection
+// (including subscribers), and waits for ServeConn goroutines to finish.
+func (s *Server) Close() {
+	s.mu.Lock()
+	s.closed = true
+	active := make([]net.Conn, 0, len(s.conns))
+	for c := range s.conns {
+		active = append(active, c)
+	}
+	s.mu.Unlock()
+	for _, c := range active {
+		_ = c.Close()
+	}
+	s.wg.Wait()
+}
+
+func (s *Server) trackConn(conn net.Conn) (ok bool, tooMany bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return false, false
+	}
+	if s.maxConns > 0 && len(s.conns) >= s.maxConns {
+		return false, true
+	}
+	s.conns[conn] = struct{}{}
+	s.wg.Add(1)
+	return true, false
+}
+
+func (s *Server) untrackConn(conn net.Conn) {
+	s.mu.Lock()
+	delete(s.conns, conn)
+	s.mu.Unlock()
+	s.wg.Done()
 }
 
 // Serve accepts connections from l until it is closed, each served in a
@@ -89,6 +151,15 @@ func (s *Server) Serve(l net.Listener) error {
 // the authorizer turns away gets one error line and nothing else.
 func (s *Server) ServeConn(conn net.Conn) {
 	defer conn.Close()
+
+	ok, tooMany := s.trackConn(conn)
+	if !ok {
+		if tooMany {
+			s.write(conn, Response{Error: &RPCError{Code: CodeBusy, Message: "too many concurrent connections"}})
+		}
+		return
+	}
+	defer s.untrackConn(conn)
 
 	if s.authorize != nil {
 		if err := s.authorize(conn); err != nil {
@@ -150,6 +221,20 @@ func (s *Server) write(conn net.Conn, v any) bool {
 // subscribe answers the request and then streams events until the app hangs up
 // or falls behind.
 func (s *Server) subscribe(conn net.Conn, req Request) {
+	s.mu.Lock()
+	if s.maxSubs > 0 && s.activeSubs >= s.maxSubs {
+		s.mu.Unlock()
+		s.write(conn, fail(req.ID, CodeBusy, errors.New("too many active subscribers")))
+		return
+	}
+	s.activeSubs++
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		s.activeSubs--
+		s.mu.Unlock()
+	}()
+
 	_ = conn.SetReadDeadline(time.Time{}) // a subscriber is meant to wait
 	sub := s.ctl.Subscribe()
 	defer sub.Close()
@@ -184,14 +269,33 @@ func fail(id json.RawMessage, code string, err error) Response {
 	return Response{ID: id, Error: &RPCError{Code: code, Message: err.Error()}}
 }
 
+func isMutatingMethod(method string) bool {
+	switch method {
+	case "start", "stop", "import_geo", "measure_delay":
+		return true
+	}
+	return false
+}
+
 // dispatch runs one request. A panic in a handler is an answer, not the end of
 // the service.
 func (s *Server) dispatch(conn net.Conn, req Request) (resp Response) {
 	defer func() {
 		if r := recover(); r != nil {
-			resp = fail(req.ID, CodeInternal, fmt.Errorf("internal error: %v", r))
+			// Do not expose raw panic values (which may contain config or
+			// internal paths) to RPC callers.
+			resp = fail(req.ID, CodeInternal, errors.New("internal error"))
 		}
 	}()
+
+	// Re-verify authorization on mutating commands so a long-lived connection
+	// cannot keep controlling the service after Fast User Switching changes
+	// the active console session.
+	if s.authorize != nil && isMutatingMethod(req.Method) {
+		if err := s.authorize(conn); err != nil {
+			return fail(req.ID, CodeForbidden, err)
+		}
+	}
 
 	ok := func(result any) Response { return Response{ID: req.ID, Result: result} }
 
@@ -257,6 +361,9 @@ func (s *Server) measureDelay(req Request) Response {
 	// to the internet: checkMeasureURL refuses the PC itself, its network and
 	// anything that is not a plain web request.
 	if err := checkMeasureURL(p.URL); err != nil {
+		return fail(req.ID, CodeBadRequest, fmt.Errorf("measure_delay: %w", err))
+	}
+	if err := checkMeasureConfig(p.ConfigJSON); err != nil {
 		return fail(req.ID, CodeBadRequest, fmt.Errorf("measure_delay: %w", err))
 	}
 	if p.TimeoutMs == 0 {

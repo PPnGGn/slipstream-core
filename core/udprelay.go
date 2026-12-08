@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/xjasonlyu/tun2socks/v2/core/adapter"
@@ -26,6 +27,17 @@ import (
 // the buffer may have been cut and is dropped.
 const udpRelayBuffer = 8 << 10
 
+// dnsUDPTimeout caps idle lifetime for single-shot DNS (port 53) flows so a
+// page load with dozens of DNS queries releases its buffers and goroutines
+// promptly instead of holding them for the full QUIC/UDP timeout. Declared as
+// a var so tests can shorten it.
+var dnsUDPTimeout = 5 * time.Second
+
+var (
+	udpActiveSessions  atomic.Int64
+	udpDroppedSessions atomic.Int64
+)
+
 var udpBuffers = sync.Pool{New: func() any {
 	b := make([]byte, udpRelayBuffer)
 	return &b
@@ -33,20 +45,36 @@ var udpBuffers = sync.Pool{New: func() any {
 
 // transportHandler is what the stack hands the connections it terminates to.
 // TCP goes to tun2socks' tunnel as it is; UDP goes to relayUDP, the same as the
-// tunnel's own relay except for the size of its buffers.
-type transportHandler struct{ tunnel *tunnel.Tunnel }
+// tunnel's own relay except for the size of its buffers, concurrency cap, and
+// single-timer watchdog.
+type transportHandler struct {
+	tunnel *tunnel.Tunnel
+	gen    uint64
+}
 
 func (h transportHandler) HandleTCP(c adapter.TCPConn) { h.tunnel.HandleTCP(c) }
 
 func (h transportHandler) HandleUDP(c adapter.UDPConn) {
-	go relayUDP(c, h.tunnel.Proxy(), statistic.DefaultManager, UDPTimeout())
+	go relayUDPWithGen(c, h.tunnel.Proxy(), statistic.DefaultManager, UDPTimeout(), h.gen)
 }
 
 // relayUDP carries one UDP session of the app, uc, through the proxy until it
 // has been idle for timeout, and closes both ends. It follows tun2socks'
 // tunnel.handleUDPConn.
 func relayUDP(uc adapter.UDPConn, p proxy.Proxy, manager *statistic.Manager, timeout time.Duration) {
-	defer uc.Close()
+	relayUDPWithGen(uc, p, manager, timeout, 0)
+}
+
+func relayUDPWithGen(uc adapter.UDPConn, p proxy.Proxy, manager *statistic.Manager, timeout time.Duration, expectedGen uint64) {
+	if capLimit := int64(maxUDPSessions); capLimit > 0 {
+		if udpActiveSessions.Add(1) > capLimit {
+			udpActiveSessions.Add(-1)
+			udpDroppedSessions.Add(1)
+			_ = uc.Close()
+			return
+		}
+		defer udpActiveSessions.Add(-1)
+	}
 
 	id := uc.ID()
 	md := &M.Metadata{
@@ -57,15 +85,26 @@ func relayUDP(uc adapter.UDPConn, p proxy.Proxy, manager *statistic.Manager, tim
 		DstPort: id.LocalPort,
 	}
 
+	if md.DstPort == 53 && timeout > dnsUDPTimeout {
+		timeout = dnsUDPTimeout
+	}
+
 	pc, err := p.DialUDP(md)
 	if err != nil {
+		_ = uc.Close()
 		tunlog.Warnf("[UDP] dial %s: %v", md.DestinationAddress(), err)
+		return
+	}
+	// If the session stopped or rotated while DialUDP was in flight, close
+	// immediately instead of holding a stale xrayProxy alive for timeout.
+	if expectedGen != 0 && sessionGen.Load() != expectedGen {
+		_ = pc.Close()
+		_ = uc.Close()
 		return
 	}
 	md.MidIP, md.MidPort = addrPortOf(pc.LocalAddr())
 
 	pc = statistic.NewUDPTracker(pc, md, manager)
-	defer pc.Close()
 
 	var remote net.Addr
 	if udpAddr := md.UDPAddr(); udpAddr != nil {
@@ -82,50 +121,99 @@ func relayUDP(uc adapter.UDPConn, p proxy.Proxy, manager *statistic.Manager, tim
 
 	tunlog.Infof("[UDP] %s <-> %s", md.SourceAddress(), md.DestinationAddress())
 
-	// Closing the peer when either direction stops wakes the other goroutine's
-	// ReadFrom immediately instead of leaving it (and its 8 KB buffer + xray
-	// UDP context) blocked until timeout.
+	// Single-owner teardown closes both sides exactly once, unblocking both
+	// ReadFrom and any stalled WriteTo immediately.
+	var closeOnce sync.Once
+	closeBoth := func() {
+		closeOnce.Do(func() {
+			_ = pc.Close()
+			_ = uc.Close()
+		})
+	}
+	defer closeBoth()
+
+	// One atomic timestamp + one AfterFunc watchdog per session replaces two
+	// SetReadDeadline calls (mutex + timer.Reset) on every single datagram and
+	// also aborts a blocked WriteTo if the session goes idle.
+	var lastActive atomic.Int64
+	lastActive.Store(time.Now().UnixNano())
+	var (
+		wdMu      sync.Mutex
+		wdStopped bool
+		wdTimer   *time.Timer
+	)
+	if timeout > 0 {
+		var checkIdle func()
+		checkIdle = func() {
+			wdMu.Lock()
+			if wdStopped {
+				wdMu.Unlock()
+				return
+			}
+			remaining := timeout - time.Since(time.Unix(0, lastActive.Load()))
+			if remaining > 0 {
+				wdTimer.Reset(remaining)
+				wdMu.Unlock()
+				return
+			}
+			wdStopped = true
+			wdMu.Unlock()
+			closeBoth()
+		}
+		wdMu.Lock()
+		wdTimer = time.AfterFunc(timeout, checkIdle)
+		wdMu.Unlock()
+		defer func() {
+			wdMu.Lock()
+			wdStopped = true
+			wdTimer.Stop()
+			wdMu.Unlock()
+		}()
+	}
+
+	// Run one direction in a child goroutine and the other inline in relayUDP
+	// (2 goroutines total per session instead of 3).
 	var wg sync.WaitGroup
-	wg.Add(2)
+	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		defer pc.Close()
-		copyDatagrams(pc, uc, remote, timeout)
+		defer closeBoth()
+		copyDatagrams(uc, pc, nil, &lastActive)
 	}()
-	go func() {
-		defer wg.Done()
-		defer uc.Close()
-		copyDatagrams(uc, pc, nil, timeout)
-	}()
+	copyDatagrams(pc, uc, remote, &lastActive)
+	closeBoth()
 	wg.Wait()
 }
 
 // copyDatagrams moves datagrams from src to dst (to is the address to send them
-// to, nil when dst knows it) until src is idle for timeout, closed or failing.
-func copyDatagrams(dst, src net.PacketConn, to net.Addr, timeout time.Duration) {
+// to, nil when dst knows it) until closed or failing, touching lastActive on
+// every datagram.
+func copyDatagrams(dst, src net.PacketConn, to net.Addr, lastActive *atomic.Int64) {
 	bp := udpBuffers.Get().(*[]byte)
 	defer udpBuffers.Put(bp)
 	buf := *bp
 
 	for {
-		_ = src.SetReadDeadline(time.Now().Add(timeout))
 		n, _, err := src.ReadFrom(buf)
 		if err != nil {
 			var ne net.Error
-			if !(errors.As(err, &ne) && ne.Timeout()) && err != io.EOF {
+			if !(errors.As(err, &ne) && ne.Timeout()) && err != io.EOF && !errors.Is(err, net.ErrClosed) {
 				tunlog.Debugf("[UDP] copy data: %v", err)
 			}
 			return
 		}
+		lastActive.Store(time.Now().UnixNano())
 		if n == len(buf) {
 			tunlog.Debugf("[UDP] drop a datagram of %d bytes or more", n)
 			continue
 		}
 		if _, err := dst.WriteTo(buf[:n], to); err != nil {
-			tunlog.Debugf("[UDP] copy data: %v", err)
+			if !errors.Is(err, net.ErrClosed) {
+				tunlog.Debugf("[UDP] copy data: %v", err)
+			}
 			return
 		}
-		_ = dst.SetReadDeadline(time.Now().Add(timeout))
+		lastActive.Store(time.Now().UnixNano())
 	}
 }
 

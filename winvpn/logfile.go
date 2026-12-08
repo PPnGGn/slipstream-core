@@ -72,6 +72,11 @@ func (r *rotatingFile) open() error {
 func (r *rotatingFile) Write(p []byte) (int, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.f == nil {
+		if err := r.open(); err != nil {
+			return 0, err
+		}
+	}
 	if r.size > 0 && r.size+int64(len(p)) > r.max {
 		if err := r.rotate(); err != nil {
 			return 0, err
@@ -83,9 +88,14 @@ func (r *rotatingFile) Write(p []byte) (int, error) {
 }
 
 // rotate moves the current file aside and starts a new one. The file is closed
-// first: Windows does not rename a file that is open.
+// first: Windows does not rename a file that is open. If reopening fails, r.f
+// stays nil so a subsequent Write retries open() instead of failing forever on
+// os.ErrClosed.
 func (r *rotatingFile) rotate() error {
-	_ = r.f.Close()
+	if r.f != nil {
+		_ = r.f.Close()
+		r.f = nil
+	}
 	_ = os.Remove(r.path + ".1")
 	if err := os.Rename(r.path, r.path+".1"); err != nil {
 		_ = r.open() // keep logging into the old file rather than nowhere
@@ -98,5 +108,10 @@ func (r *rotatingFile) rotate() error {
 func (r *rotatingFile) Close() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.f.Close()
+	if r.f == nil {
+		return nil
+	}
+	err := r.f.Close()
+	r.f = nil
+	return err
 }

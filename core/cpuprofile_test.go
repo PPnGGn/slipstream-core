@@ -9,7 +9,16 @@ import (
 	"testing"
 )
 
+func TestWriteCPUProfileRequiresDebug(t *testing.T) {
+	SetVerboseLogs(false)
+	t.Cleanup(func() { SetVerboseLogs(false) })
+	if _, err := WriteCPUProfile(t.TempDir(), "denied", 1); !errors.Is(err, ErrDebugOnly) {
+		t.Errorf("WriteCPUProfile in release = %v, want ErrDebugOnly", err)
+	}
+}
+
 func TestWriteCPUProfile(t *testing.T) {
+	enableDebugForTest(t)
 	dir := t.TempDir()
 
 	path, err := WriteCPUProfile(dir, "test", 1)
@@ -38,6 +47,7 @@ func TestWriteCPUProfile(t *testing.T) {
 // The profile is for a measurement of seconds, not a recording that runs
 // until someone stops it.
 func TestWriteCPUProfileRefusesBadInput(t *testing.T) {
+	enableDebugForTest(t)
 	for _, seconds := range []int{0, -1, maxCPUProfileSeconds + 1} {
 		if _, err := WriteCPUProfile(t.TempDir(), "x", seconds); err == nil {
 			t.Errorf("seconds = %d: want an error", seconds)
@@ -54,6 +64,7 @@ func TestWriteCPUProfileRefusesBadInput(t *testing.T) {
 // Go samples one profile at a time. A second request must be refused before it
 // touches a file: with the same name it would empty the file the first is filling.
 func TestWriteCPUProfileOneAtATime(t *testing.T) {
+	enableDebugForTest(t)
 	dir := t.TempDir()
 
 	// A profile is running: its place is taken.

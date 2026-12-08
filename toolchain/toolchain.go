@@ -21,8 +21,9 @@
 // set from our own init: the AEADs that other packages build in their init would
 // be set up without the hardware tables, and work with them later.
 //
-// The change covers the HTTP/2 client inside net/http. golang.org/x/net/http2,
-// which the MASQUE transport of xray uses, has the same cap and is not changed.
+// The change covers both the HTTP/2 client inside net/http (Prepare) and
+// golang.org/x/net/http2 (PrepareXNet + WriteWorkFile), which xray-core's
+// XHTTP (splithttp) transport uses directly for HTTP/2 streams.
 package toolchain
 
 import (
@@ -114,22 +115,26 @@ func changes() []change {
 // changed. It refuses, with nothing left behind, a source in which one of the
 // files is not the one its change was written against.
 func Prepare(srcRoot, dest string) (created bool, err error) {
+	absSrc, err := filepath.Abs(srcRoot)
+	if err != nil {
+		return false, fmt.Errorf("toolchain: resolve src %q: %w", srcRoot, err)
+	}
+	absDest, err := filepath.Abs(dest)
+	if err != nil {
+		return false, fmt.Errorf("toolchain: resolve dest %q: %w", dest, err)
+	}
+	if rel, err := filepath.Rel(absSrc, absDest); err == nil && (rel == "." || (!strings.HasPrefix(rel, ".."+string(filepath.Separator)) && rel != "..")) {
+		return false, fmt.Errorf("toolchain: dest %q must not equal or be inside src %q", dest, srcRoot)
+	}
+
 	version, err := goVersion(srcRoot)
 	if err != nil {
 		return false, err
 	}
 	cs := changes()
+	results := make([][]byte, len(cs))
 	var stamp strings.Builder
 	fmt.Fprintf(&stamp, "%s\n", version)
-	for _, c := range cs {
-		fmt.Fprintf(&stamp, "%s %s %s\n", c.rel, c.pinned, c.what)
-	}
-	want := stamp.String()
-	if got, err := os.ReadFile(filepath.Join(dest, stampName)); err == nil && string(got) == want {
-		return false, nil
-	}
-
-	results := make([][]byte, len(cs))
 	for i, c := range cs {
 		orig, err := os.ReadFile(filepath.Join(srcRoot, filepath.FromSlash(c.rel)))
 		if err != nil {
@@ -142,13 +147,30 @@ func Prepare(srcRoot, dest string) (created bool, err error) {
 		if results[i], err = c.apply(orig); err != nil {
 			return false, err
 		}
+		fmt.Fprintf(&stamp, "%s %s %s %s\n", c.rel, c.pinned, c.what, hashOf(results[i]))
+	}
+	want := stamp.String()
+	if got, err := os.ReadFile(filepath.Join(dest, stampName)); err == nil && string(got) == want {
+		// Verify the patched files in dest still match expected hashes so local
+		// edits or corruption cannot silently enter a release build.
+		intact := true
+		for i, c := range cs {
+			b, err := os.ReadFile(filepath.Join(dest, filepath.FromSlash(c.rel)))
+			if err != nil || hashOf(b) != hashOf(results[i]) {
+				intact = false
+				break
+			}
+		}
+		if intact {
+			return false, nil
+		}
 	}
 
-	partial := dest + ".partial"
-	if err := os.RemoveAll(partial); err != nil {
+	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
 		return false, err
 	}
-	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+	partial, err := os.MkdirTemp(filepath.Dir(dest), ".ios-go-partial-*")
+	if err != nil {
 		return false, err
 	}
 	fail := func(err error) (bool, error) {
