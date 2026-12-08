@@ -193,3 +193,8 @@ commit history).
 `make check` runs everything; `.github/workflows/ci.yml` runs it on every push, pull request and once a day (new
 vulnerabilities appear without a change here). `make check-xray-pin` compares the xray-core pin with the one of the
 rules repository (`RULES_DIR`, `../slipstream-georules` by default) before a release.
+
+`make check` also ends with `make secrets`: this repository is public, and a downloaded subscription or a client
+config is a set of working servers with live credentials. Committed once, it stays in the history, in every tag and
+in every release source archive — deleting the file later does not remove it. Run `make hooks` once per clone to get
+the same scan in `pre-commit`, and `make secrets-history` to audit what is already committed.

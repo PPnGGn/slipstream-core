@@ -20,3 +20,21 @@
 *.dylib
 *.test
 *.out
+
+# Downloaded subscriptions and client configs: they are working servers with
+# live credentials, and a public repository keeps them in the history, in every
+# tag and in every release source archive. `make secrets` enforces the list (see
+# tool/secrets_scan.py).
+tmp_*.json
+sub_*.json
+*_sub*.json
+subscription*.json
+*.ovpn
+wg*.conf
+*.mobileconfig
+.env
+.env.*
+
+# Python (tool/)
+__pycache__/
+*.pyc

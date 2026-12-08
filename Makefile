@@ -40,7 +40,7 @@ ANDROID_TARGETS := android
 # once per version of Go; it is not in git (.toolchain/).
 IOS_GOROOT := $(CURDIR)/.toolchain/ios-go
 
-.PHONY: bind bind-android bind-ios ios-toolchain build build-windows vet vet-windows tidy check check-fmt test vuln lint check-xray-pin
+.PHONY: bind bind-android bind-ios ios-toolchain build build-windows vet vet-windows tidy check check-fmt test vuln lint check-xray-pin secrets secrets-history secrets-test hooks
 
 # The service of the Windows client: one exe, built from ./desktop. It works from
 # any system (CGO_ENABLED=0, nothing of Windows is linked in). wintun.dll is not
@@ -59,7 +59,7 @@ build-windows:
 GOVULNCHECK := golang.org/x/vuln/cmd/govulncheck@v1.9.0
 STATICCHECK := honnef.co/go/tools/cmd/staticcheck@v0.8.2
 
-check: check-fmt vet vet-windows test vuln lint
+check: check-fmt vet vet-windows test vuln lint secrets
 
 # Not the copy of the Go toolchain in .toolchain/: it is Go's own source, and the
 # directories that start with a dot are left out of ./... by the go tool already.
@@ -143,3 +143,21 @@ check-xray-pin:
 		echo "bump both, or the trimmed .dat may not parse in the app."; exit 1; \
 	fi; \
 	echo "check-xray-pin: ok ($$here)"
+
+# A downloaded subscription is a set of working servers with live credentials.
+# Committed once, it stays in the history, in every tag and in every release
+# source archive, and deleting the file later does not remove it. This is a
+# public repository, so `check` (what CI runs) refuses one, and `make hooks`
+# wires the same scan into git so it runs before every commit.
+secrets:
+	python3 tool/secrets_scan.py --tree
+
+secrets-history:
+	python3 tool/secrets_scan.py --history
+
+secrets-test:
+	python3 -m unittest discover -s tool/tests -p 'test_*.py'
+
+hooks:
+	git config core.hooksPath .githooks
+	@echo "pre-commit hook enabled: .githooks/pre-commit"
