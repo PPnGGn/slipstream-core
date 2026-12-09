@@ -3,7 +3,6 @@ package ios
 import (
 	"errors"
 	"fmt"
-	"io"
 	"math"
 	"runtime"
 	"time"
@@ -56,24 +55,6 @@ func SetHandler(h Handler) {
 type PacketFlow interface {
 	ReadPacket() ([]byte, error)
 	WritePacket(packet []byte) error
-}
-
-// BatchPacketFlow is an optional extension of PacketFlow for Swift bridges
-// that batch packets over NEPacketTunnelFlow.readPacketObjects /
-// writePacketObjects using length-prefixed [uint16 BE len][payload]... frames.
-// Implementing it cuts ObjC<->Go crossing overhead by 30-60x without breaking
-// callers that only implement PacketFlow.
-type BatchPacketFlow interface {
-	PacketFlow
-	ReadPackets() ([]byte, error)
-	WritePackets(framed []byte) error
-}
-
-// CloseablePacketFlow is an optional extension of PacketFlow whose Close
-// unblocks an in-flight ReadPacket / ReadPackets call so Stop() finishes
-// immediately without waiting for the 2 s timeout.
-type CloseablePacketFlow interface {
-	Close() error
 }
 
 // maxConsecutiveInvalidPackets guards against a broken bridge returning empty
@@ -142,44 +123,6 @@ func (p packetFlowRW) WritePacketOwned(packet []byte) error {
 	return p.flow.WritePacket(packet)
 }
 
-type batchPacketFlowRW struct {
-	packetFlowRW
-	batch BatchPacketFlow
-}
-
-func (b batchPacketFlowRW) ReadPackets() ([]byte, error)     { return b.batch.ReadPackets() }
-func (b batchPacketFlowRW) WritePackets(framed []byte) error { return b.batch.WritePackets(framed) }
-
-type closeablePacketFlowRW struct {
-	packetFlowRW
-	closer CloseablePacketFlow
-}
-
-func (c closeablePacketFlowRW) Close() error { return c.closer.Close() }
-
-type batchCloseablePacketFlowRW struct {
-	batchPacketFlowRW
-	closer CloseablePacketFlow
-}
-
-func (c batchCloseablePacketFlowRW) Close() error { return c.closer.Close() }
-
-func wrapPacketFlow(flow PacketFlow) io.ReadWriter {
-	base := packetFlowRW{flow: flow}
-	batch, isBatch := flow.(BatchPacketFlow)
-	closer, isClose := flow.(CloseablePacketFlow)
-	switch {
-	case isBatch && isClose:
-		return batchCloseablePacketFlowRW{batchPacketFlowRW: batchPacketFlowRW{packetFlowRW: base, batch: batch}, closer: closer}
-	case isBatch:
-		return batchPacketFlowRW{packetFlowRW: base, batch: batch}
-	case isClose:
-		return closeablePacketFlowRW{packetFlowRW: base, closer: closer}
-	default:
-		return base
-	}
-}
-
 // TunnelNetwork is what the extension gives the virtual interface of one
 // session: addresses, the mask of the IPv4 one, a DNS address of the same /24
 // (nothing answers there; for a client that answers the system's queries itself)
@@ -216,15 +159,14 @@ func Start(configJson string, flow PacketFlow, assetDir string) error {
 	if flow == nil {
 		return errors.New("start: nil packet flow")
 	}
-	return slipcore.StartIO(configJson, wrapPacketFlow(flow), assetDir)
+	return slipcore.StartIO(configJson, packetFlowRW{flow: flow}, assetDir)
 }
 
 // Stop ends the session. Safe to call at any time and any number of times; if
 // a Start is still working, Stop waits for it and then stops what it started.
 //
 // Make the flow's blocked ReadPacket return an error before calling Stop (the
-// app's bridge does it in close(), or implement CloseablePacketFlow). Stop
-// waits for the read side for two seconds and then gives up, logging it, and
+// app's bridge does it in close()). Stop waits for the read side for two seconds and then gives up, logging it, and
 // schedules a background 2x GC + FreeOSMemory pass so the stopped session's
 // heap and sync.Pool victim cache are returned before the next Start.
 func Stop() error {

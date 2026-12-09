@@ -2,10 +2,8 @@ package core
 
 import (
 	"bytes"
-	"encoding/binary"
 	"io"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,28 +13,27 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
 
-type fakeBatchAndCloseFlow struct {
-	mu       sync.Mutex
-	inFrames [][]byte
-	written  [][]byte
-	closed   atomic.Bool
-	unblock  chan struct{}
+// fakePacketFlow hands out inbound packets one per ReadPacket, keeps what is
+// written, and blocks once it runs out until close() is called, as the app's
+// bridge does.
+type fakePacketFlow struct {
+	mu      sync.Mutex
+	in      [][]byte
+	written [][]byte
+	once    sync.Once
+	unblock chan struct{}
 }
 
-func (f *fakeBatchAndCloseFlow) Read([]byte) (int, error)    { return 0, io.EOF }
-func (f *fakeBatchAndCloseFlow) Write(b []byte) (int, error) { return len(b), nil }
-func (f *fakeBatchAndCloseFlow) Close() error {
-	if f.closed.CompareAndSwap(false, true) {
-		close(f.unblock)
-	}
-	return nil
-}
+func (f *fakePacketFlow) Read([]byte) (int, error)    { return 0, io.EOF }
+func (f *fakePacketFlow) Write(b []byte) (int, error) { return len(b), nil }
 
-func (f *fakeBatchAndCloseFlow) ReadPackets() ([]byte, error) {
+func (f *fakePacketFlow) close() { f.once.Do(func() { close(f.unblock) }) }
+
+func (f *fakePacketFlow) ReadPacket() ([]byte, error) {
 	f.mu.Lock()
-	if len(f.inFrames) > 0 {
-		out := f.inFrames[0]
-		f.inFrames = f.inFrames[1:]
+	if len(f.in) > 0 {
+		out := f.in[0]
+		f.in = f.in[1:]
 		f.mu.Unlock()
 		return out, nil
 	}
@@ -45,10 +42,10 @@ func (f *fakeBatchAndCloseFlow) ReadPackets() ([]byte, error) {
 	return nil, io.EOF
 }
 
-func (f *fakeBatchAndCloseFlow) WritePackets(framed []byte) error {
+func (f *fakePacketFlow) WritePacketOwned(p []byte) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.written = append(f.written, append([]byte(nil), framed...))
+	f.written = append(f.written, p)
 	return nil
 }
 
@@ -76,23 +73,12 @@ func (d *capturingDispatcher) DeliverNetworkPacket(proto tcpip.NetworkProtocolNu
 
 func (*capturingDispatcher) DeliverLinkPacket(tcpip.NetworkProtocolNumber, *stack.PacketBuffer) {}
 
-func framePackets(pkts ...[]byte) []byte {
-	var buf bytes.Buffer
-	var hdr [2]byte
-	for _, p := range pkts {
-		binary.BigEndian.PutUint16(hdr[:], uint16(len(p)))
-		buf.Write(hdr[:])
-		buf.Write(p)
-	}
-	return buf.Bytes()
-}
-
-func TestIOSLinkEndpointBatchInboundOutboundAndClose(t *testing.T) {
+func TestIOSLinkEndpointInboundOutboundAndClose(t *testing.T) {
 	p1 := []byte{0x45, 0x00, 0x00, 0x14, 1, 2, 3, 4} // IPv4
 	p2 := []byte{0x60, 0x00, 0x00, 0x00, 5, 6, 7, 8} // IPv6
-	flow := &fakeBatchAndCloseFlow{
-		inFrames: [][]byte{framePackets(p1, p2)},
-		unblock:  make(chan struct{}),
+	flow := &fakePacketFlow{
+		in:      [][]byte{p1, p2},
+		unblock: make(chan struct{}),
 	}
 
 	ep, err := newIOSLinkEndpoint(flow, defaultMTU)
@@ -131,7 +117,7 @@ func TestIOSLinkEndpointBatchInboundOutboundAndClose(t *testing.T) {
 	}
 	disp.mu.Unlock()
 
-	// Enqueue two outbound packets and verify they arrive framed.
+	// Enqueue two outbound packets and verify they reach the flow one by one.
 	var list stack.PacketBufferList
 	for _, raw := range [][]byte{p1, p2} {
 		list.PushBack(stack.NewPacketBuffer(stack.PacketBufferOptions{
@@ -147,9 +133,7 @@ func TestIOSLinkEndpointBatchInboundOutboundAndClose(t *testing.T) {
 	var outPkts [][]byte
 	for len(outPkts) < 2 && time.Now().Before(deadline) {
 		flow.mu.Lock()
-		for _, f := range flow.written {
-			outPkts = append(outPkts, unframePackets(f)...)
-		}
+		outPkts = append(outPkts, flow.written...)
 		flow.written = nil
 		flow.mu.Unlock()
 		if len(outPkts) < 2 {
@@ -160,7 +144,9 @@ func TestIOSLinkEndpointBatchInboundOutboundAndClose(t *testing.T) {
 		t.Fatalf("outbound packets = %x, want [%x, %x]", outPkts, p1, p2)
 	}
 
-	// Closing the endpoint must invoke flow.Close() so dispatchLoop unblocks immediately.
+	// The app's bridge makes the blocked read fail before Stop closes the
+	// endpoint; after both, the endpoint's goroutines are done.
+	flow.close()
 	ep.Close()
 	waitDone := make(chan struct{})
 	go func() { ep.Wait(); close(waitDone) }()
@@ -169,23 +155,6 @@ func TestIOSLinkEndpointBatchInboundOutboundAndClose(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("iosLinkEndpoint.Wait did not finish after Close()")
 	}
-	if !flow.closed.Load() {
-		t.Error("iosLinkEndpoint.Close did not close Closeable flow")
-	}
-}
-
-func unframePackets(framed []byte) [][]byte {
-	var out [][]byte
-	for len(framed) >= 2 {
-		n := int(binary.BigEndian.Uint16(framed[:2]))
-		framed = framed[2:]
-		if n == 0 || n > len(framed) {
-			break
-		}
-		out = append(out, append([]byte(nil), framed[:n]...))
-		framed = framed[n:]
-	}
-	return out
 }
 
 type ownedBenchFlow struct {

@@ -384,50 +384,14 @@ func TestBridgeLeavesOrdinaryAddressesAloneWithFakeDNSOn(t *testing.T) {
 	}
 }
 
-type halfCloseFakeConn struct {
-	net.Conn
-	closedWrite bool
-	closedRead  bool
-	closed      bool
-}
-
-func (h *halfCloseFakeConn) CloseWrite() error { h.closedWrite = true; return nil }
-func (h *halfCloseFakeConn) CloseRead() error  { h.closedRead = true; return nil }
-func (h *halfCloseFakeConn) Close() error      { h.closed = true; return h.Conn.Close() }
-
-func TestCancelConnForwardsCloseWriteAndCloseRead(t *testing.T) {
+func TestCancelConnClosesOnceAndCancels(t *testing.T) {
 	a, b := net.Pipe()
 	defer b.Close()
-	inner := &halfCloseFakeConn{Conn: a}
-	cc := newCancelConn(inner, func() {}, 0)
-	defer cc.Close()
-
-	cw, ok := any(cc).(interface{ CloseWrite() error })
-	if !ok {
-		t.Fatal("cancelConn does not implement CloseWrite")
-	}
-	cr, ok := any(cc).(interface{ CloseRead() error })
-	if !ok {
-		t.Fatal("cancelConn does not implement CloseRead")
-	}
-	if err := cw.CloseWrite(); err != nil || !inner.closedWrite {
-		t.Errorf("CloseWrite did not forward: err=%v closedWrite=%v", err, inner.closedWrite)
-	}
-	if err := cr.CloseRead(); err != nil || !inner.closedRead {
-		t.Errorf("CloseRead did not forward: err=%v closedRead=%v", err, inner.closedRead)
-	}
-}
-
-func TestCancelConnIdleWatchdogClosesSilentConn(t *testing.T) {
-	a, b := net.Pipe()
-	defer b.Close()
-	cancelled := make(chan struct{})
-	cc := newCancelConn(a, func() { close(cancelled) }, 120*time.Millisecond)
-	defer cc.Close()
-
-	select {
-	case <-cancelled:
-	case <-time.After(2 * time.Second):
-		t.Fatal("silent TCP cancelConn was not closed by idle watchdog")
+	cancels := 0
+	cc := &cancelConn{Conn: a, cancel: func() { cancels++ }}
+	_ = cc.Close()
+	_ = cc.Close()
+	if cancels != 1 {
+		t.Errorf("cancel ran %d times, want 1", cancels)
 	}
 }

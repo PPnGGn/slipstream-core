@@ -21,9 +21,10 @@
 // set from our own init: the AEADs that other packages build in their init would
 // be set up without the hardware tables, and work with them later.
 //
-// The change covers both the HTTP/2 client inside net/http (Prepare) and
-// golang.org/x/net/http2 (PrepareXNet + WriteWorkFile), which xray-core's
-// XHTTP (splithttp) transport uses directly for HTTP/2 streams.
+// The change is in the HTTP/2 client inside net/http only. It covers
+// golang.org/x/net/http2 as well (xray-core's XHTTP transport) because, from
+// x/net v0.62 on Go 1.27+, its Transport hands streams to that client
+// (transport_wrap.go); TestXNetHTTP2StreamsWithABodyCostLittleInTheCopy pins it.
 package toolchain
 
 import (

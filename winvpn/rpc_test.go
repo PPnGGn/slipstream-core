@@ -478,16 +478,22 @@ func TestRPCPanicDoesNotLeakInternalDetails(t *testing.T) {
 	}
 }
 
-func TestRPCMeasureDelayRefusesLocalProxyConfig(t *testing.T) {
-	srv, _, engine, _ := newTestServer(t, nil)
-	c := connect(t, srv)
-	ssrfCfg := `{"outbounds":[{"protocol":"socks","tag":"proxy","settings":{"servers":[{"address":"127.0.0.1","port":8080}]}}]}`
-	r := c.call("measure_delay", map[string]any{"configJson": ssrfCfg, "url": "https://example.test/204"})
-	if r.Error == nil || r.Error.Code != CodeBadRequest {
-		t.Fatalf("reply = %+v, want bad_request", r)
-	}
-	if engine.gotURL != "" {
-		t.Errorf("engine was called despite loopback proxy outbound: %q", engine.gotURL)
+// A proxy server on the LAN or behind Tailscale is a real setup: start takes
+// such a config, and the delay of that server must be measurable too.
+func TestRPCMeasureDelayAcceptsAProxyOnThePrivateNetwork(t *testing.T) {
+	for name, addr := range map[string]string{"lan": "192.168.1.10", "tailscale": "100.101.102.103"} {
+		t.Run(name, func(t *testing.T) {
+			srv, _, engine, _ := newTestServer(t, nil)
+			c := connect(t, srv)
+			cfg := `{"outbounds":[{"protocol":"vless","tag":"proxy","settings":{"vnext":[{"address":"` + addr + `","port":443}]}}]}`
+			r := c.call("measure_delay", map[string]any{"configJson": cfg, "url": "https://example.test/204"})
+			if r.Error != nil {
+				t.Fatalf("reply = %+v, want a result", r)
+			}
+			if engine.gotURL != "https://example.test/204" {
+				t.Errorf("engine got url %q, want the probe url", engine.gotURL)
+			}
+		})
 	}
 }
 

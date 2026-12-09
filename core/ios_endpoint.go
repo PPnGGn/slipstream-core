@@ -2,7 +2,6 @@ package core
 
 import (
 	"context"
-	"encoding/binary"
 	"errors"
 	"io"
 	"sync"
@@ -14,15 +13,10 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
 
-const (
-	// iosOutQueueLen bounds how many outbound packets gVisor may queue ahead
-	// of the Network Extension flow. tun2socks/iobased uses 1024 (~1.5 MB);
-	// 256 (~384 KB) is plenty for a single mobile interface and cuts peak RAM.
-	iosOutQueueLen = 256
-
-	iosMaxBatchPackets = 64
-	iosMaxBatchBytes   = 64 << 10
-)
+// iosOutQueueLen bounds how many outbound packets gVisor may queue ahead of
+// the Network Extension flow. tun2socks/iobased uses 1024 (~1.5 MB); 256
+// (~384 KB) is plenty for a single mobile interface and cuts peak RAM.
+const iosOutQueueLen = 256
 
 // PacketReader is an optional fast path for packet sources (such as iOS
 // PacketFlow) that already return one freshly-owned IP packet slice per call.
@@ -41,43 +35,23 @@ type OwnedPacketWriter interface {
 	WritePacketOwned(packet []byte) error
 }
 
-// BatchPacketReader is an optional zero-boilerplate batching interface for
-// mobile bridges (such as NEPacketTunnelFlow.readPacketObjects): one call
-// returns multiple IP packets framed as [uint16 BE length][payload]... to cut
-// ObjC<->Go crossing overhead by 30-60x.
-type BatchPacketReader interface {
-	ReadPackets() ([]byte, error)
-}
-
-// BatchPacketWriter is the outbound counterpart to BatchPacketReader: receives
-// one or more IP packets framed as [uint16 BE length][payload]... in a single
-// bridge call.
-type BatchPacketWriter interface {
-	WritePackets(framed []byte) error
-}
-
 // iosLinkEndpoint replaces tun2socks/core/device/iobased on iOS.
 //
 // Compared to iobased.Endpoint:
 //   - Outbound queue is 256 packets instead of 1024 (~1.1 MB saved).
 //   - Inbound io.ReadWriter reuses one MTU scratch buffer instead of allocating
-//     make([]byte, 1500) per packet, and PacketReader / BatchPacketReader skip
-//     the scratch copy altogether.
-//   - Outbound materializes a packet once (or packs up to 64 packets for
-//     BatchPacketWriter) instead of ToBuffer + Flatten + second make+copy.
+//     make([]byte, 1500) per packet, and PacketReader skips the scratch copy
+//     altogether.
+//   - Outbound materializes a packet once instead of ToBuffer + Flatten +
+//     second make+copy.
 //   - Enables CapabilityRXChecksumOffload (packets come from the local kernel
 //     network stack) while keeping TX checksum calculation in gVisor.
-//   - Closes rw if it implements io.Closer, unblocking a blocked reader during
-//     Stop() without waiting for the 2 s timeout.
 type iosLinkEndpoint struct {
 	*channel.Endpoint
 
 	rw          io.ReadWriter
 	pktReader   PacketReader
 	ownedWriter OwnedPacketWriter
-	batchReader BatchPacketReader
-	batchWriter BatchPacketWriter
-	closer      io.Closer
 
 	mtu uint32
 
@@ -101,9 +75,6 @@ func newIOSLinkEndpoint(rw io.ReadWriter, mtu uint32) (*iosLinkEndpoint, error) 
 	}
 	ep.pktReader, _ = rw.(PacketReader)
 	ep.ownedWriter, _ = rw.(OwnedPacketWriter)
-	ep.batchReader, _ = rw.(BatchPacketReader)
-	ep.batchWriter, _ = rw.(BatchPacketWriter)
-	ep.closer, _ = rw.(io.Closer)
 	return ep, nil
 }
 
@@ -140,9 +111,6 @@ func (e *iosLinkEndpoint) Close() {
 			e.cancelOut()
 		}
 		e.Endpoint.Close()
-		if e.closer != nil {
-			_ = e.closer.Close()
-		}
 	})
 }
 
@@ -169,24 +137,6 @@ func (e *iosLinkEndpoint) injectPacket(raw []byte) {
 func (e *iosLinkEndpoint) dispatchLoop(cancel context.CancelFunc) {
 	defer cancel()
 
-	if e.batchReader != nil {
-		for {
-			framed, err := e.batchReader.ReadPackets()
-			if err != nil {
-				return
-			}
-			for len(framed) >= 2 {
-				n := int(binary.BigEndian.Uint16(framed[:2]))
-				framed = framed[2:]
-				if n == 0 || n > len(framed) {
-					break
-				}
-				e.injectPacket(framed[:n])
-				framed = framed[n:]
-			}
-		}
-	}
-
 	if e.pktReader != nil {
 		for {
 			raw, err := e.pktReader.ReadPacket()
@@ -211,10 +161,6 @@ func (e *iosLinkEndpoint) dispatchLoop(cancel context.CancelFunc) {
 }
 
 func (e *iosLinkEndpoint) outboundLoop(ctx context.Context) {
-	if e.batchWriter != nil {
-		e.outboundBatchLoop(ctx)
-		return
-	}
 	for {
 		pkt := e.ReadContext(ctx)
 		if pkt == nil {
@@ -222,50 +168,6 @@ func (e *iosLinkEndpoint) outboundLoop(ctx context.Context) {
 		}
 		_ = e.writePacket(pkt)
 	}
-}
-
-func (e *iosLinkEndpoint) outboundBatchLoop(ctx context.Context) {
-	var batch []*stack.PacketBuffer
-	for {
-		first := e.ReadContext(ctx)
-		if first == nil {
-			return
-		}
-		batch = append(batch[:0], first)
-		totalBytes := 2 + first.Size()
-		for len(batch) < iosMaxBatchPackets && totalBytes < iosMaxBatchBytes {
-			next := e.Read()
-			if next == nil {
-				break
-			}
-			if totalBytes+2+next.Size() > iosMaxBatchBytes {
-				// Flush current batch first, then write next in the following iteration.
-				// Avoid dropping next by writing current batch now and starting a new one.
-				e.flushBatch(batch, totalBytes)
-				batch = append(batch[:0], next)
-				totalBytes = 2 + next.Size()
-				continue
-			}
-			batch = append(batch, next)
-			totalBytes += 2 + next.Size()
-		}
-		e.flushBatch(batch, totalBytes)
-	}
-}
-
-func (e *iosLinkEndpoint) flushBatch(batch []*stack.PacketBuffer, totalBytes int) {
-	framed := make([]byte, totalBytes)
-	off := 0
-	for _, pkt := range batch {
-		size := pkt.Size()
-		binary.BigEndian.PutUint16(framed[off:off+2], uint16(size))
-		off += 2
-		for _, s := range pkt.AsSlices() {
-			off += copy(framed[off:], s)
-		}
-		pkt.DecRef()
-	}
-	_ = e.batchWriter.WritePackets(framed[:off])
 }
 
 func (e *iosLinkEndpoint) writePacket(pkt *stack.PacketBuffer) tcpip.Error {

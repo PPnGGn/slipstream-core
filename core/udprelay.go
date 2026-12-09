@@ -33,10 +33,7 @@ const udpRelayBuffer = 8 << 10
 // a var so tests can shorten it.
 var dnsUDPTimeout = 5 * time.Second
 
-var (
-	udpActiveSessions  atomic.Int64
-	udpDroppedSessions atomic.Int64
-)
+var udpActiveSessions atomic.Int64
 
 var udpBuffers = sync.Pool{New: func() any {
 	b := make([]byte, udpRelayBuffer)
@@ -69,7 +66,7 @@ func relayUDPWithGen(uc adapter.UDPConn, p proxy.Proxy, manager *statistic.Manag
 	if capLimit := int64(maxUDPSessions); capLimit > 0 {
 		if udpActiveSessions.Add(1) > capLimit {
 			udpActiveSessions.Add(-1)
-			udpDroppedSessions.Add(1)
+			tunlog.Warnf("[UDP] %d sessions are open, refusing one more", capLimit)
 			_ = uc.Close()
 			return
 		}

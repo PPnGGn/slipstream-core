@@ -535,9 +535,7 @@ func (c *Controller) reconnectLoop(cancel <-chan struct{}) {
 			c.mu.Lock()
 			again := c.tunnelLostAgain
 			c.tunnelLostAgain = false
-			if !again {
-				c.active = true
-			}
+			c.active = true
 			c.mu.Unlock()
 			if !again {
 				c.setStatus(StatusInfo{

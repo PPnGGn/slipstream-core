@@ -363,9 +363,9 @@ func (s *Server) measureDelay(req Request) Response {
 	if err := checkMeasureURL(p.URL); err != nil {
 		return fail(req.ID, CodeBadRequest, fmt.Errorf("measure_delay: %w", err))
 	}
-	if err := checkMeasureConfig(p.ConfigJSON); err != nil {
-		return fail(req.ID, CodeBadRequest, fmt.Errorf("measure_delay: %w", err))
-	}
+	// The proxy server in the config is not checked the same way: a server on
+	// the LAN or behind Tailscale is a real setup, start accepts it just the
+	// same, and env: addresses are refused by the core's hardening of the config.
 	if p.TimeoutMs == 0 {
 		p.TimeoutMs = defaultMeasureMs
 	}
