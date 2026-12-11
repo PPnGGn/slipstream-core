@@ -334,35 +334,34 @@ func TestControllerForwardsLogLines(t *testing.T) {
 func TestSubscriberThatFallsBehindIsClosed(t *testing.T) {
 	c, _ := newTestController(newFakeEngine(), nil)
 	slow := c.Subscribe()
+	defer slow.Close()
 	fast := c.Subscribe()
 	defer fast.Close()
 
-	done := make(chan struct{})
-	go func() { // keeps up
-		for range fast.C {
-		}
-		close(done)
-	}()
-	for range 500 {
+	for i := range subscriberBuffer + 1 {
 		c.OnLog("info", "x", "xray")
+		select {
+		case _, ok := <-fast.C:
+			if !ok {
+				t.Fatalf("the fast subscription closed at event %d", i+1)
+			}
+		default:
+			t.Fatalf("the fast subscription did not receive event %d", i+1)
+		}
 	}
 
-	closed := false
-	deadline := time.After(2 * time.Second)
-	for !closed {
-		select {
-		case _, ok := <-slow.C:
-			closed = !ok
-		case <-deadline:
-			t.Fatal("the slow subscription was never closed")
-		}
-	}
-	// The fast one is still open.
+	takeEvents(t, slow, subscriberBuffer)
 	select {
-	case <-done:
-		t.Error("the subscription that kept up was closed too")
+	case _, ok := <-slow.C:
+		if ok {
+			t.Fatal("the slow subscription received the overflow event")
+		}
 	default:
+		t.Fatal("the slow subscription was not closed on overflow")
 	}
+
+	c.OnLog("info", "after overflow", "xray")
+	takeEvents(t, fast, 1)
 }
 
 func TestSubscriptionCloseIsSafeTwice(t *testing.T) {
